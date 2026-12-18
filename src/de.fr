@@ -1,0 +1,442 @@
+//! TOML deserialization via `serde::Deserializer`.
+
+use std::fmt;
+
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
+
+use crate::{
+    parser::parse,
+    value::{Error, Table, Value},
+};
+
+impl de::Error for Error {
+    fn custom<T: fmt::Display>(msg: T) -> Error {
+        Error::new(format!("{}", msg))
+    }
+}
+
+/// Parses a TOML document string and deserializes it into `T`.
+pub fn from_str<T: DeserializeOwned>(s: &str) -> Result<T, Error> {
+    let table = parse(s)?;
+    from_value(Value::Table(table))
+}
+
+/// Deserializes a TOML [`Value`] into `T`.
+pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
+    T::deserialize(ValueDeserializer { value })
+}
+
+struct ValueDeserializer {
+    value: Value,
+}
+
+impl<'de> Deserializer<'de> for ValueDeserializer {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.value {
+            Value::Boolean(b) => visitor.visit_bool(b),
+            Value::Integer(n) => visitor.visit_i64(n),
+            Value::Float(x) => visitor.visit_f64(x),
+            Value::String(s) => visitor.visit_string(s),
+            Value::Array(arr) => visitor.visit_seq(VecSeqAccess { items: arr, idx: 0 }),
+            Value::Table(t) => visitor.visit_map(TableMapAccess {
+                table: t,
+                idx: 0,
+                pending_val: None,
+            }),
+        }
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.value {
+            Value::Integer(n) => visitor.visit_f64(n as f64),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.value {
+            Value::Integer(n) => visitor.visit_f64(n as f64),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_some(self)
+    }
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_unit()
+    }
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_unit()
+    }
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_newtype_struct(self)
+    }
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.value {
+            Value::String(s) => visitor.visit_enum(UnitEnumAccess { variant: s }),
+            Value::Table(mut t) => {
+                if t.keys.len() != 1 {
+                    return Err(Error::new(format!(
+                        "expected single-key table for enum, got {} keys",
+                        t.keys.len()
+                    )));
+                }
+                let k = t.keys.remove(0);
+                let v = t.vals.remove(0);
+                visitor.visit_enum(TableEnumAccess {
+                    variant: k,
+                    value: v,
+                })
+            }
+            other => Err(Error::new(format!(
+                "expected string or table for enum, got {}",
+                other.type_str()
+            ))),
+        }
+    }
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_any(visitor)
+    }
+}
+
+struct VecSeqAccess {
+    items: Vec<Value>,
+    idx: usize,
+}
+
+impl<'de> SeqAccess<'de> for VecSeqAccess {
+    type Error = Error;
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        if self.idx >= self.items.len() {
+            return Ok(None);
+        }
+        let v = std::mem::replace(&mut self.items[self.idx], Value::Boolean(false));
+        self.idx += 1;
+        Ok(Some(seed.deserialize(ValueDeserializer { value: v })?))
+    }
+}
+
+struct TableMapAccess {
+    table: Table,
+    idx: usize,
+    pending_val: Option<Value>,
+}
+
+impl<'de> MapAccess<'de> for TableMapAccess {
+    type Error = Error;
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        if self.idx >= self.table.keys.len() {
+            return Ok(None);
+        }
+        let k = std::mem::take(&mut self.table.keys[self.idx]);
+        let v = std::mem::replace(&mut self.table.vals[self.idx], Value::Boolean(false));
+        self.idx += 1;
+        self.pending_val = Some(v);
+        Ok(Some(seed.deserialize(ValueDeserializer {
+            value: Value::String(k),
+        })?))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        let v = self
+            .pending_val
+            .take()
+            .ok_or_else(|| Error::new("next_value_seed called before next_key_seed".to_string()))?;
+        seed.deserialize(ValueDeserializer { value: v })
+    }
+}
+
+struct UnitEnumAccess {
+    variant: String,
+}
+
+impl<'de> EnumAccess<'de> for UnitEnumAccess {
+    type Error = Error;
+    type Variant = UnitVariantAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, UnitVariantAccess), Error> {
+        let val = seed.deserialize(ValueDeserializer {
+            value: Value::String(self.variant),
+        })?;
+        Ok((val, UnitVariantAccess))
+    }
+}
+
+struct UnitVariantAccess;
+
+impl<'de> VariantAccess<'de> for UnitVariantAccess {
+    type Error = Error;
+    fn unit_variant(self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _seed: T) -> Result<T::Value, Error> {
+        Err(Error::new("expected newtype variant, got unit string".to_string()))
+    }
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, _visitor: V) -> Result<V::Value, Error> {
+        Err(Error::new("expected tuple variant, got unit string".to_string()))
+    }
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Error> {
+        Err(Error::new("expected struct variant, got unit string".to_string()))
+    }
+}
+
+struct TableEnumAccess {
+    variant: String,
+    value: Value,
+}
+
+impl<'de> EnumAccess<'de> for TableEnumAccess {
+    type Error = Error;
+    type Variant = ValueVariantAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, ValueVariantAccess), Error> {
+        let val = seed.deserialize(ValueDeserializer {
+            value: Value::String(self.variant),
+        })?;
+        Ok((val, ValueVariantAccess { value: self.value }))
+    }
+}
+
+struct ValueVariantAccess {
+    value: Value,
+}
+
+impl<'de> VariantAccess<'de> for ValueVariantAccess {
+    type Error = Error;
+    fn unit_variant(self) -> Result<(), Error> {
+        Err(Error::new("expected unit variant, got table".to_string()))
+    }
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Error> {
+        seed.deserialize(ValueDeserializer { value: self.value })
+    }
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, Error> {
+        ValueDeserializer { value: self.value }.deserialize_seq(visitor)
+    }
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        ValueDeserializer { value: self.value }.deserialize_struct("", fields, visitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::ser::to_string;
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Server {
+        host: String,
+        port: u16,
+        tls: bool,
+        ratio: f64,
+        optional: Option<String>,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Item {
+        name: String,
+        count: i64,
+    }
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Doc {
+        title: String,
+        tags: Vec<String>,
+        server: Server,
+        item: Vec<Item>,
+    }
+
+    #[test]
+    fn parse_dom_features() {
+        let src = r#"
+# Comment
+title = "Hello\nWorld"
+raw = 'C:\Users\fero'
+multi = """
+line 1
+line 2"""
+multi_lit = '''
+literal \n here'''
+hex = 0xdead_beef
+oct = 0o755
+bin = 0b1010_0101
+pi = 3.14159
+inline = { a = 1, b = "two" }
+nested.x.y = true
+
+[[items]]
+name = "first"
+
+[[items]]
+name = "second"
+"#;
+        let t = parse(src).unwrap();
+        assert_eq!(t.str("title"), Some("Hello\nWorld"));
+        assert_eq!(t.str("raw"), Some("C:\\Users\\fero"));
+        assert_eq!(t.str("multi"), Some("line 1\nline 2"));
+        assert_eq!(t.str("multi_lit"), Some("literal \\n here"));
+        assert_eq!(t.get("hex").and_then(|v| v.as_integer()), Some(0xdeadbeef));
+        assert_eq!(t.get("oct").and_then(|v| v.as_integer()), Some(0o755));
+        assert_eq!(t.get("bin").and_then(|v| v.as_integer()), Some(0b10100101));
+        assert_eq!(
+            t.table("inline").and_then(|m| m.str("b")),
+            Some("two")
+        );
+        assert_eq!(
+            t.table("nested")
+                .and_then(|m| m.table("x"))
+                .and_then(|m| m.get("y"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let items = t.get("items").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].as_table().and_then(|m| m.str("name")), Some("second"));
+    }
+
+    #[test]
+    fn serde_round_trip() {
+        let doc = Doc {
+            title: "Fero".to_string(),
+            tags: vec!["fast".to_string(), "safe".to_string()],
+            server: Server {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                tls: true,
+                ratio: 0.75,
+                optional: None,
+            },
+            item: vec![
+                Item {
+                    name: "alpha".to_string(),
+                    count: 1,
+                },
+                Item {
+                    name: "beta".to_string(),
+                    count: 2,
+                },
+            ],
+        };
+        let encoded = to_string(&doc).unwrap();
+        let decoded: Doc = from_str(encoded.as_str()).unwrap();
+        assert_eq!(decoded, doc);
+    }
+}

@@ -1,0 +1,774 @@
+//! TOML serialization: `format_table`, `format_value`, and `serde::Serializer`.
+
+use std::fmt;
+
+use serde::ser::{
+    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+    SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+};
+
+use crate::value::{Error, Table, Value};
+
+impl ser::Error for Error {
+    fn custom<T: fmt::Display>(msg: T) -> Error {
+        Error::new(format!("{}", msg))
+    }
+}
+
+/// Serializes any [`Serialize`] value into a [`Value`].
+pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
+    value.serialize(ValueSerializer)
+}
+
+/// Serializes any [`Serialize`] struct or map as a TOML document string.
+pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    let v = to_value(value)?;
+    match v {
+        Value::Table(t) => Ok(format_table(&t)),
+        _ => Err(Error::new(
+            "TOML document root must serialize to a table (struct or map)".to_string(),
+        )),
+    }
+}
+
+/// Alias for [`to_string`] (TOML output is always cleanly formatted).
+pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    to_string(value)
+}
+
+/// Formats a [`Table`] as a complete TOML document.
+pub fn format_table(table: &Table) -> String {
+    let mut out = String::new();
+    let mut prefix: Vec<String> = Vec::new();
+    emit_table(table, &mut prefix, &mut out);
+    out
+}
+
+/// Formats a single [`Value`] in inline TOML syntax.
+pub fn format_value(v: &Value) -> String {
+    let mut out = String::new();
+    emit_inline_value(v, &mut out);
+    out
+}
+
+fn emit_table(table: &Table, prefix: &mut Vec<String>, out: &mut String) {
+    // 1. Direct scalar / non-table / non-table-array entries first
+    for i in 0..table.keys.len() {
+        let k = &table.keys[i];
+        let v = &table.vals[i];
+        if is_section_value(v) {
+            continue;
+        }
+        emit_key(k.as_str(), out);
+        out.push_str(" = ");
+        emit_inline_value(v, out);
+        out.push('\n');
+    }
+
+    // 2. Sub-tables and arrays of tables
+    for i in 0..table.keys.len() {
+        let k = &table.keys[i];
+        let v = &table.vals[i];
+        match v {
+            Value::Table(sub) => {
+                if !is_section_value(v) {
+                    continue;
+                }
+                prefix.push(k.clone());
+                if sub.is_empty() || has_direct_entries(sub) {
+                    if out.len() > 0 && !out.ends_with("\n\n") {
+                        out.push('\n');
+                    }
+                    out.push('[');
+                    emit_key_path(prefix.as_slice(), out);
+                    out.push_str("]\n");
+                }
+                emit_table(sub, prefix, out);
+                prefix.pop();
+            }
+            Value::Array(arr) if is_array_of_tables(arr) => {
+                prefix.push(k.clone());
+                for elem in arr.iter() {
+                    if let Value::Table(sub) = elem {
+                        if out.len() > 0 && !out.ends_with("\n\n") {
+                            out.push('\n');
+                        }
+                        out.push_str("[[");
+                        emit_key_path(prefix.as_slice(), out);
+                        out.push_str("]]\n");
+                        emit_table(sub, prefix, out);
+                    }
+                }
+                prefix.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_section_value(v: &Value) -> bool {
+    match v {
+        Value::Table(t) => !t.inline,
+        Value::Array(arr) => is_array_of_tables(arr),
+        _ => false,
+    }
+}
+
+fn is_array_of_tables(arr: &Vec<Value>) -> bool {
+    if arr.len() == 0 {
+        return false;
+    }
+    for v in arr.iter() {
+        match v {
+            Value::Table(_) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn has_direct_entries(t: &Table) -> bool {
+    for v in t.vals.iter() {
+        if !is_section_value(v) {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_key_path(path: &[String], out: &mut String) {
+    for i in 0..path.len() {
+        if i > 0 {
+            out.push('.');
+        }
+        emit_key(path[i].as_str(), out);
+    }
+}
+
+fn emit_key(k: &str, out: &mut String) {
+    if k.len() > 0 && is_bare_key(k) {
+        out.push_str(k);
+    } else {
+        emit_escaped_string(k, out);
+    }
+}
+
+fn is_bare_key(s: &str) -> bool {
+    for b in s.as_bytes() {
+        if !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_escaped_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                out.push_str(format!("\\u{:04X}", c as u32).as_str());
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn emit_inline_value(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => emit_escaped_string(s.as_str(), out),
+        Value::Integer(n) => out.push_str(format!("{}", n).as_str()),
+        Value::Float(x) => {
+            if x.is_nan() {
+                out.push_str("nan");
+            } else if x.is_infinite() {
+                if *x < 0.0 {
+                    out.push_str("-inf");
+                } else {
+                    out.push_str("inf");
+                }
+            } else {
+                let s = format!("{}", x);
+                out.push_str(s.as_str());
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    out.push_str(".0");
+                }
+            }
+        }
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Array(arr) => {
+            out.push('[');
+            for i in 0..arr.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                emit_inline_value(&arr[i], out);
+            }
+            out.push(']');
+        }
+        Value::Table(t) => {
+            out.push_str("{ ");
+            for i in 0..t.keys.len() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                emit_key(t.keys[i].as_str(), out);
+                out.push_str(" = ");
+                emit_inline_value(&t.vals[i], out);
+            }
+            if t.keys.len() > 0 {
+                out.push(' ');
+            }
+            out.push('}');
+        }
+    }
+}
+
+// --- serde::Serializer -> Value ----------------------------------------------
+
+struct ValueSerializer;
+
+impl Serializer for ValueSerializer {
+    type Ok = Value;
+    type Error = Error;
+    type SerializeSeq = SeqSer;
+    type SerializeTuple = SeqSer;
+    type SerializeTupleStruct = SeqSer;
+    type SerializeTupleVariant = TupleVariantSer;
+    type SerializeMap = MapSer;
+    type SerializeStruct = StructSer;
+    type SerializeStructVariant = StructVariantSer;
+
+    fn serialize_bool(self, v: bool) -> Result<Value, Error> {
+        Ok(Value::Boolean(v))
+    }
+    fn serialize_i8(self, v: i8) -> Result<Value, Error> {
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_i16(self, v: i16) -> Result<Value, Error> {
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_i32(self, v: i32) -> Result<Value, Error> {
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_i64(self, v: i64) -> Result<Value, Error> {
+        Ok(Value::Integer(v))
+    }
+    fn serialize_i128(self, v: i128) -> Result<Value, Error> {
+        if v < i64::MIN as i128 || v > i64::MAX as i128 {
+            return Err(Error::new("i128 out of range for TOML integer".to_string()));
+        }
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_u8(self, v: u8) -> Result<Value, Error> {
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_u16(self, v: u16) -> Result<Value, Error> {
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_u32(self, v: u32) -> Result<Value, Error> {
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_u64(self, v: u64) -> Result<Value, Error> {
+        if v > i64::MAX as u64 {
+            return Err(Error::new("u64 out of range for TOML integer".to_string()));
+        }
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_u128(self, v: u128) -> Result<Value, Error> {
+        if v > i64::MAX as u128 {
+            return Err(Error::new("u128 out of range for TOML integer".to_string()));
+        }
+        Ok(Value::Integer(v as i64))
+    }
+    fn serialize_f32(self, v: f32) -> Result<Value, Error> {
+        Ok(Value::Float(v as f64))
+    }
+    fn serialize_f64(self, v: f64) -> Result<Value, Error> {
+        Ok(Value::Float(v))
+    }
+    fn serialize_char(self, v: char) -> Result<Value, Error> {
+        let mut s = String::new();
+        s.push(v);
+        Ok(Value::String(s))
+    }
+    fn serialize_str(self, v: &str) -> Result<Value, Error> {
+        Ok(Value::String(v.to_string()))
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value, Error> {
+        let mut arr: Vec<Value> = Vec::with_capacity(v.len());
+        for b in v {
+            arr.push(Value::Integer(*b as i64));
+        }
+        Ok(Value::Array(arr))
+    }
+    fn serialize_none(self) -> Result<Value, Error> {
+        Err(Error::new("TOML has no null value (omit None fields)".to_string()))
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value, Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<Value, Error> {
+        Err(Error::new("TOML cannot serialize unit".to_string()))
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Value, Error> {
+        Ok(Value::Table(Table::new()))
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<Value, Error> {
+        Ok(Value::String(variant.to_string()))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Value, Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<Value, Error> {
+        let mut t = Table::new();
+        t.insert(variant.to_string(), value.serialize(ValueSerializer)?);
+        Ok(Value::Table(t))
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<SeqSer, Error> {
+        Ok(SeqSer {
+            items: Vec::with_capacity(len.unwrap_or(0)),
+        })
+    }
+    fn serialize_tuple(self, len: usize) -> Result<SeqSer, Error> {
+        Ok(SeqSer {
+            items: Vec::with_capacity(len),
+        })
+    }
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<SeqSer, Error> {
+        Ok(SeqSer {
+            items: Vec::with_capacity(len),
+        })
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<TupleVariantSer, Error> {
+        Ok(TupleVariantSer {
+            variant: variant.to_string(),
+            items: Vec::with_capacity(len),
+        })
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<MapSer, Error> {
+        Ok(MapSer {
+            table: Table::new(),
+            next_key: None,
+        })
+    }
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<StructSer, Error> {
+        Ok(StructSer {
+            table: Table::new(),
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<StructVariantSer, Error> {
+        Ok(StructVariantSer {
+            variant: variant.to_string(),
+            table: Table::new(),
+        })
+    }
+}
+
+struct SeqSer {
+    items: Vec<Value>,
+}
+
+impl SerializeSeq for SeqSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        Ok(Value::Array(self.items))
+    }
+}
+
+impl SerializeTuple for SeqSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        Ok(Value::Array(self.items))
+    }
+}
+
+impl SerializeTupleStruct for SeqSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        Ok(Value::Array(self.items))
+    }
+}
+
+struct TupleVariantSer {
+    variant: String,
+    items: Vec<Value>,
+}
+
+impl SerializeTupleVariant for TupleVariantSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        let mut t = Table::new();
+        t.insert(self.variant, Value::Array(self.items));
+        Ok(Value::Table(t))
+    }
+}
+
+struct MapSer {
+    table: Table,
+    next_key: Option<String>,
+}
+
+impl SerializeMap for MapSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Error> {
+        match key.serialize(ValueSerializer)? {
+            Value::String(s) => {
+                self.next_key = Some(s);
+                Ok(())
+            }
+            other => Err(Error::new(format!(
+                "TOML table keys must be strings, got {}",
+                other.type_str()
+            ))),
+        }
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        let k = self
+            .next_key
+            .take()
+            .ok_or_else(|| Error::new("serialize_value called before serialize_key".to_string()))?;
+        match value.serialize(OptionAwareValueSerializer)? {
+            Some(v) => {
+                self.table.insert(k, v);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+struct StructSer {
+    table: Table,
+}
+
+impl SerializeStruct for StructSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        match value.serialize(OptionAwareValueSerializer)? {
+            Some(v) => {
+                self.table.insert(key.to_string(), v);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+struct StructVariantSer {
+    variant: String,
+    table: Table,
+}
+
+impl SerializeStructVariant for StructVariantSer {
+    type Ok = Value;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        match value.serialize(OptionAwareValueSerializer)? {
+            Some(v) => {
+                self.table.insert(key.to_string(), v);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+    fn end(self) -> Result<Value, Error> {
+        let mut outer = Table::new();
+        outer.insert(self.variant, Value::Table(self.table));
+        Ok(Value::Table(outer))
+    }
+}
+
+// Wraps ValueSerializer so `None` fields in structs/maps are omitted cleanly
+// instead of failing.
+struct OptionAwareValueSerializer;
+
+impl Serializer for OptionAwareValueSerializer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    type SerializeSeq = OptSeqSer;
+    type SerializeTuple = OptSeqSer;
+    type SerializeTupleStruct = OptSeqSer;
+    type SerializeTupleVariant = OptTupleVariantSer;
+    type SerializeMap = OptMapSer;
+    type SerializeStruct = OptStructSer;
+    type SerializeStructVariant = OptStructVariantSer;
+
+    fn serialize_bool(self, v: bool) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Boolean(v)))
+    }
+    fn serialize_i8(self, v: i8) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v as i64)))
+    }
+    fn serialize_i16(self, v: i16) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v as i64)))
+    }
+    fn serialize_i32(self, v: i32) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v as i64)))
+    }
+    fn serialize_i64(self, v: i64) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v)))
+    }
+    fn serialize_i128(self, v: i128) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_i128(v)?))
+    }
+    fn serialize_u8(self, v: u8) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v as i64)))
+    }
+    fn serialize_u16(self, v: u16) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v as i64)))
+    }
+    fn serialize_u32(self, v: u32) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Integer(v as i64)))
+    }
+    fn serialize_u64(self, v: u64) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_u64(v)?))
+    }
+    fn serialize_u128(self, v: u128) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_u128(v)?))
+    }
+    fn serialize_f32(self, v: f32) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Float(v as f64)))
+    }
+    fn serialize_f64(self, v: f64) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::Float(v)))
+    }
+    fn serialize_char(self, v: char) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_char(v)?))
+    }
+    fn serialize_str(self, v: &str) -> Result<Option<Value>, Error> {
+        Ok(Some(Value::String(v.to_string())))
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_bytes(v)?))
+    }
+    fn serialize_none(self) -> Result<Option<Value>, Error> {
+        Ok(None)
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Option<Value>, Error> {
+        Ok(Some(value.serialize(ValueSerializer)?))
+    }
+    fn serialize_unit(self) -> Result<Option<Value>, Error> {
+        Ok(None)
+    }
+    fn serialize_unit_struct(self, name: &'static str) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_unit_struct(name)?))
+    }
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        idx: u32,
+        variant: &'static str,
+    ) -> Result<Option<Value>, Error> {
+        Ok(Some(ValueSerializer.serialize_unit_variant(name, idx, variant)?))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Option<Value>, Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        idx: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<Option<Value>, Error> {
+        Ok(Some(
+            ValueSerializer.serialize_newtype_variant(name, idx, variant, value)?,
+        ))
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<OptSeqSer, Error> {
+        Ok(OptSeqSer(ValueSerializer.serialize_seq(len)?))
+    }
+    fn serialize_tuple(self, len: usize) -> Result<OptSeqSer, Error> {
+        Ok(OptSeqSer(ValueSerializer.serialize_tuple(len)?))
+    }
+    fn serialize_tuple_struct(self, name: &'static str, len: usize) -> Result<OptSeqSer, Error> {
+        Ok(OptSeqSer(ValueSerializer.serialize_tuple_struct(name, len)?))
+    }
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        idx: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<OptTupleVariantSer, Error> {
+        Ok(OptTupleVariantSer(
+            ValueSerializer.serialize_tuple_variant(name, idx, variant, len)?,
+        ))
+    }
+    fn serialize_map(self, len: Option<usize>) -> Result<OptMapSer, Error> {
+        Ok(OptMapSer(ValueSerializer.serialize_map(len)?))
+    }
+    fn serialize_struct(self, name: &'static str, len: usize) -> Result<OptStructSer, Error> {
+        Ok(OptStructSer(ValueSerializer.serialize_struct(name, len)?))
+    }
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        idx: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<OptStructVariantSer, Error> {
+        Ok(OptStructVariantSer(
+            ValueSerializer.serialize_struct_variant(name, idx, variant, len)?,
+        ))
+    }
+}
+
+struct OptSeqSer(SeqSer);
+impl SerializeSeq for OptSeqSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Error> {
+        SerializeSeq::serialize_element(&mut self.0, v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(SerializeSeq::end(self.0)?))
+    }
+}
+impl SerializeTuple for OptSeqSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Error> {
+        SerializeTuple::serialize_element(&mut self.0, v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(SerializeTuple::end(self.0)?))
+    }
+}
+impl SerializeTupleStruct for OptSeqSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Error> {
+        SerializeTupleStruct::serialize_field(&mut self.0, v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(SerializeTupleStruct::end(self.0)?))
+    }
+}
+
+struct OptTupleVariantSer(TupleVariantSer);
+impl SerializeTupleVariant for OptTupleVariantSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Error> {
+        self.0.serialize_field(v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(self.0.end()?))
+    }
+}
+
+struct OptMapSer(MapSer);
+impl SerializeMap for OptMapSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, k: &T) -> Result<(), Error> {
+        self.0.serialize_key(k)
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Error> {
+        self.0.serialize_value(v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(self.0.end()?))
+    }
+}
+
+struct OptStructSer(StructSer);
+impl SerializeStruct for OptStructSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, k: &'static str, v: &T) -> Result<(), Error> {
+        self.0.serialize_field(k, v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(self.0.end()?))
+    }
+}
+
+struct OptStructVariantSer(StructVariantSer);
+impl SerializeStructVariant for OptStructVariantSer {
+    type Ok = Option<Value>;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, k: &'static str, v: &T) -> Result<(), Error> {
+        self.0.serialize_field(k, v)
+    }
+    fn end(self) -> Result<Option<Value>, Error> {
+        Ok(Some(self.0.end()?))
+    }
+}

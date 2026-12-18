@@ -1,0 +1,12 @@
+[package]
+name = "toml"
+version = "0.1.0"
+description = "TOML 1.0 parser, serializer, and DOM with serde support"
+license = "MIT"
+repository = "https://github.com/fero-crates/toml"
+authors = ["Fero Contributors"]
+categories = ["encoding", "config", "parser-implementations"]
+keywords = ["toml", "config", "serde", "parser"]
+
+[dependencies]
+serde = "0.1.0"

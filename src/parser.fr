@@ -1,0 +1,782 @@
+//! TOML 1.0 parser producing an ordered [`Table`].
+
+use crate::value::{Error, Table, Value};
+
+/// Parses a TOML 1.0 document into a root [`Table`].
+pub fn parse(text: &str) -> Result<Table, Error> {
+    let mut p = Parser {
+        s: text.as_bytes(),
+        i: 0,
+        line: 1,
+    };
+    let mut root = Table::new();
+    root.explicit = true;
+    // Current table header path (empty = root). Each step is either a table
+    // key or an array-of-tables index (handled via `cur_path`).
+    let mut cur_path: Vec<PathStep> = Vec::new();
+
+    loop {
+        p.skip_ws_and_newlines();
+        if p.i >= p.s.len() {
+            break;
+        }
+        let line = p.line;
+        if p.s[p.i] == b'[' {
+            let is_array = p.i + 1 < p.s.len() && p.s[p.i + 1] == b'[';
+            p.i += if is_array { 2 } else { 1 };
+            p.skip_space();
+            let path = p.key_path()?;
+            p.skip_space();
+            if is_array {
+                p.expect(b']')?;
+                p.expect(b']')?;
+            } else {
+                p.expect(b']')?;
+            }
+            p.end_of_line()?;
+            cur_path = if is_array {
+                ensure_array_table(&mut root, &path, line)?
+            } else {
+                ensure_header_table(&mut root, &path, line)?
+            };
+            continue;
+        }
+        let key = p.key_path()?;
+        p.skip_space();
+        p.expect(b'=')?;
+        p.skip_space();
+        let val = p.value()?;
+        p.end_of_line()?;
+        let cur = resolve_mut(&mut root, &cur_path);
+        insert_dotted(cur, &key, val, line)?;
+    }
+
+    Ok(root)
+}
+
+#[derive(Clone)]
+enum PathStep {
+    Key(String),
+    ArrayElem(String, usize),
+}
+
+fn resolve_mut<'a>(root: &'a mut Table, path: &[PathStep]) -> &'a mut Table {
+    let mut cur = root;
+    for step in path.iter() {
+        match step {
+            PathStep::Key(k) => {
+                cur = cur
+                    .get_mut(k.as_str())
+                    .and_then(|v| v.as_table_mut())
+                    .unwrap();
+            }
+            PathStep::ArrayElem(k, idx) => {
+                cur = cur
+                    .get_mut(k.as_str())
+                    .and_then(|v| v.as_array_mut())
+                    .and_then(|a| a.get_mut(*idx))
+                    .and_then(|v| v.as_table_mut())
+                    .unwrap();
+            }
+        }
+    }
+    cur
+}
+
+fn ensure_header_table(root: &mut Table, path: &[String], line: u32) -> Result<Vec<PathStep>, Error> {
+    let mut steps: Vec<PathStep> = Vec::new();
+    ensure_header_rec(root, path, line, &mut steps)?;
+    Ok(steps)
+}
+
+fn ensure_header_rec(
+    cur: &mut Table,
+    path: &[String],
+    line: u32,
+    steps: &mut Vec<PathStep>,
+) -> Result<(), Error> {
+    if path.len() == 0 {
+        return Ok(());
+    }
+    let seg = &path[0];
+    let is_last = path.len() == 1;
+    if !cur.contains_key(seg.as_str()) {
+        cur.push_with_line(seg.clone(), Value::Table(Table::new()), line);
+    }
+    match cur.get_mut(seg.as_str()).unwrap() {
+        Value::Table(t) => {
+            if t.inline {
+                return Err(Error::at_line(
+                    line,
+                    format!("cannot extend inline table '{}'", seg),
+                ));
+            }
+            if is_last {
+                if t.explicit {
+                    return Err(Error::at_line(
+                        line,
+                        format!("duplicate table [{}]", seg),
+                    ));
+                }
+                t.explicit = true;
+            }
+            steps.push(PathStep::Key(seg.clone()));
+            ensure_header_rec(t, &path[1..], line, steps)
+        }
+        Value::Array(a) => {
+            if is_last {
+                return Err(Error::at_line(
+                    line,
+                    format!("'{}' is already an array of tables", seg),
+                ));
+            }
+            if a.len() == 0 {
+                return Err(Error::at_line(line, format!("'{}' is an array", seg)));
+            }
+            let last_idx = a.len() - 1;
+            match &mut a[last_idx] {
+                Value::Table(t) => {
+                    steps.push(PathStep::ArrayElem(seg.clone(), last_idx));
+                    ensure_header_rec(t, &path[1..], line, steps)
+                }
+                _ => Err(Error::at_line(line, format!("'{}' is not a table", seg))),
+            }
+        }
+        _ => Err(Error::at_line(line, format!("'{}' is not a table", seg))),
+    }
+}
+
+fn ensure_array_table(root: &mut Table, path: &[String], line: u32) -> Result<Vec<PathStep>, Error> {
+    let mut steps: Vec<PathStep> = Vec::new();
+    ensure_array_rec(root, path, line, &mut steps)?;
+    Ok(steps)
+}
+
+fn ensure_array_rec(
+    cur: &mut Table,
+    path: &[String],
+    line: u32,
+    steps: &mut Vec<PathStep>,
+) -> Result<(), Error> {
+    if path.len() == 1 {
+        let last = &path[0];
+        let mut elem = Table::new();
+        elem.explicit = true;
+        if !cur.contains_key(last.as_str()) {
+            cur.push_with_line(last.clone(), Value::Array(vec![Value::Table(elem)]), line);
+            steps.push(PathStep::ArrayElem(last.clone(), 0));
+            return Ok(());
+        }
+        return match cur.get_mut(last.as_str()).unwrap() {
+            Value::Array(a) => {
+                let idx = a.len();
+                a.push(Value::Table(elem));
+                steps.push(PathStep::ArrayElem(last.clone(), idx));
+                Ok(())
+            }
+            _ => Err(Error::at_line(
+                line,
+                format!("'{}' is already defined and not an array of tables", last),
+            )),
+        };
+    }
+    let seg = &path[0];
+    if !cur.contains_key(seg.as_str()) {
+        cur.push_with_line(seg.clone(), Value::Table(Table::new()), line);
+    }
+    match cur.get_mut(seg.as_str()).unwrap() {
+        Value::Table(t) => {
+            if t.inline {
+                return Err(Error::at_line(
+                    line,
+                    format!("cannot extend inline table '{}'", seg),
+                ));
+            }
+            steps.push(PathStep::Key(seg.clone()));
+            ensure_array_rec(t, &path[1..], line, steps)
+        }
+        Value::Array(a) => {
+            if a.len() == 0 {
+                return Err(Error::at_line(line, format!("'{}' is an array", seg)));
+            }
+            let last_idx = a.len() - 1;
+            match &mut a[last_idx] {
+                Value::Table(t) => {
+                    steps.push(PathStep::ArrayElem(seg.clone(), last_idx));
+                    ensure_array_rec(t, &path[1..], line, steps)
+                }
+                _ => Err(Error::at_line(line, format!("'{}' is not a table", seg))),
+            }
+        }
+        _ => Err(Error::at_line(line, format!("'{}' is not a table", seg))),
+    }
+}
+
+fn insert_dotted(cur: &mut Table, path: &[String], val: Value, line: u32) -> Result<(), Error> {
+    if path.len() == 1 {
+        let last = &path[0];
+        if cur.contains_key(last.as_str()) {
+            return Err(Error::at_line(line, format!("duplicate key '{}'", last)));
+        }
+        cur.push_with_line(last.clone(), val, line);
+        return Ok(());
+    }
+    let seg = &path[0];
+    if !cur.contains_key(seg.as_str()) {
+        cur.push_with_line(seg.clone(), Value::Table(Table::new()), line);
+    }
+    match cur.get_mut(seg.as_str()).unwrap() {
+        Value::Table(t) => {
+            if t.inline {
+                return Err(Error::at_line(
+                    line,
+                    format!("cannot extend inline table '{}'", seg),
+                ));
+            }
+            insert_dotted(t, &path[1..], val, line)
+        }
+        _ => Err(Error::at_line(line, format!("'{}' is not a table", seg))),
+    }
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+    line: u32,
+}
+
+impl<'a> Parser<'a> {
+    fn err(&self, msg: String) -> Error {
+        Error::at_line(self.line, msg)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.i < self.s.len() {
+            Some(self.s[self.i])
+        } else {
+            None
+        }
+    }
+
+    fn skip_space(&mut self) {
+        while self.i < self.s.len() && (self.s[self.i] == b' ' || self.s[self.i] == b'\t') {
+            self.i += 1;
+        }
+    }
+
+    fn skip_ws_and_newlines(&mut self) {
+        loop {
+            self.skip_space();
+            if self.i >= self.s.len() {
+                break;
+            }
+            let b = self.s[self.i];
+            if b == b'#' {
+                while self.i < self.s.len() && self.s[self.i] != b'\n' {
+                    self.i += 1;
+                }
+            } else if b == b'\r' {
+                self.i += 1;
+                if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                    self.i += 1;
+                }
+                self.line += 1;
+            } else if b == b'\n' {
+                self.i += 1;
+                self.line += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn end_of_line(&mut self) -> Result<(), Error> {
+        self.skip_space();
+        if self.i >= self.s.len() {
+            return Ok(());
+        }
+        if self.s[self.i] == b'#' {
+            while self.i < self.s.len() && self.s[self.i] != b'\n' {
+                self.i += 1;
+            }
+        }
+        if self.i >= self.s.len() {
+            return Ok(());
+        }
+        if self.s[self.i] == b'\r' {
+            self.i += 1;
+            if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                self.i += 1;
+            }
+            self.line += 1;
+            return Ok(());
+        }
+        if self.s[self.i] == b'\n' {
+            self.i += 1;
+            self.line += 1;
+            return Ok(());
+        }
+        Err(self.err(format!(
+            "unexpected character '{}' at end of line",
+            self.s[self.i] as char
+        )))
+    }
+
+    fn expect(&mut self, ch: u8) -> Result<(), Error> {
+        if self.i < self.s.len() && self.s[self.i] == ch {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(self.err(format!("expected '{}'", ch as char)))
+        }
+    }
+
+    fn key_path(&mut self) -> Result<Vec<String>, Error> {
+        let mut parts: Vec<String> = Vec::new();
+        loop {
+            self.skip_space();
+            parts.push(self.simple_key()?);
+            self.skip_space();
+            if self.peek() == Some(b'.') {
+                self.i += 1;
+                continue;
+            }
+            break;
+        }
+        Ok(parts)
+    }
+
+    fn simple_key(&mut self) -> Result<String, Error> {
+        match self.peek() {
+            Some(b'"') => self.basic_string(),
+            Some(b'\'') => self.literal_string(),
+            Some(_) => {
+                let start = self.i;
+                while self.i < self.s.len() && is_bare_key_char(self.s[self.i]) {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(self.err("expected key".to_string()));
+                }
+                String::from_utf8(self.s[start..self.i].to_vec())
+                    .map_err(|_| self.err("invalid UTF-8 in key".to_string()))
+            }
+            None => Err(self.err("unexpected end of input while reading key".to_string())),
+        }
+    }
+
+    fn value(&mut self) -> Result<Value, Error> {
+        match self.peek() {
+            Some(b'"') => {
+                if self.i + 2 < self.s.len()
+                    && self.s[self.i + 1] == b'"'
+                    && self.s[self.i + 2] == b'"'
+                {
+                    Ok(Value::String(self.multiline_basic_string()?))
+                } else {
+                    Ok(Value::String(self.basic_string()?))
+                }
+            }
+            Some(b'\'') => {
+                if self.i + 2 < self.s.len()
+                    && self.s[self.i + 1] == b'\''
+                    && self.s[self.i + 2] == b'\''
+                {
+                    Ok(Value::String(self.multiline_literal_string()?))
+                } else {
+                    Ok(Value::String(self.literal_string()?))
+                }
+            }
+            Some(b'[') => self.array(),
+            Some(b'{') => self.inline_table(),
+            Some(_) => self.scalar(),
+            None => Err(self.err("expected value".to_string())),
+        }
+    }
+
+    fn basic_string(&mut self) -> Result<String, Error> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.i < self.s.len() {
+            let b = self.s[self.i];
+            if b == b'"' {
+                self.i += 1;
+                return Ok(out);
+            }
+            if b == b'\n' || b == b'\r' {
+                return Err(self.err("unterminated string".to_string()));
+            }
+            if b == b'\\' {
+                self.i += 1;
+                self.escape(&mut out)?;
+                continue;
+            }
+            let ch = self.next_utf8_char()?;
+            out.push(ch);
+        }
+        Err(self.err("unterminated string".to_string()))
+    }
+
+    fn multiline_basic_string(&mut self) -> Result<String, Error> {
+        self.i += 3;
+        // Trim an immediate newline right after opening """
+        if self.i < self.s.len() && self.s[self.i] == b'\r' {
+            self.i += 1;
+            if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                self.i += 1;
+            }
+            self.line += 1;
+        } else if self.i < self.s.len() && self.s[self.i] == b'\n' {
+            self.i += 1;
+            self.line += 1;
+        }
+        let mut out = String::new();
+        while self.i < self.s.len() {
+            if self.s[self.i] == b'"'
+                && self.i + 2 < self.s.len()
+                && self.s[self.i + 1] == b'"'
+                && self.s[self.i + 2] == b'"'
+            {
+                self.i += 3;
+                // Up to 2 additional quotes before closing delimiter
+                let mut extra = 0;
+                while extra < 2 && self.i < self.s.len() && self.s[self.i] == b'"' {
+                    out.push('"');
+                    self.i += 1;
+                    extra += 1;
+                }
+                return Ok(out);
+            }
+            if self.s[self.i] == b'\\' {
+                self.i += 1;
+                // Line-ending backslash trims whitespace & newlines
+                let save = self.i;
+                while self.i < self.s.len()
+                    && (self.s[self.i] == b' ' || self.s[self.i] == b'\t')
+                {
+                    self.i += 1;
+                }
+                if self.i < self.s.len()
+                    && (self.s[self.i] == b'\n' || self.s[self.i] == b'\r')
+                {
+                    while self.i < self.s.len() {
+                        let c = self.s[self.i];
+                        if c == b' ' || c == b'\t' {
+                            self.i += 1;
+                        } else if c == b'\r' {
+                            self.i += 1;
+                            if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                                self.i += 1;
+                            }
+                            self.line += 1;
+                        } else if c == b'\n' {
+                            self.i += 1;
+                            self.line += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                self.i = save;
+                self.escape(&mut out)?;
+                continue;
+            }
+            if self.s[self.i] == b'\r' {
+                self.i += 1;
+                if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                    self.i += 1;
+                }
+                self.line += 1;
+                out.push('\n');
+                continue;
+            }
+            if self.s[self.i] == b'\n' {
+                self.i += 1;
+                self.line += 1;
+                out.push('\n');
+                continue;
+            }
+            let ch = self.next_utf8_char()?;
+            out.push(ch);
+        }
+        Err(self.err("unterminated multi-line basic string".to_string()))
+    }
+
+    fn literal_string(&mut self) -> Result<String, Error> {
+        self.expect(b'\'')?;
+        let start = self.i;
+        while self.i < self.s.len() {
+            let b = self.s[self.i];
+            if b == b'\'' {
+                let res = String::from_utf8(self.s[start..self.i].to_vec())
+                    .map_err(|_| self.err("invalid UTF-8 in literal string".to_string()))?;
+                self.i += 1;
+                return Ok(res);
+            }
+            if b == b'\n' || b == b'\r' {
+                return Err(self.err("unterminated literal string".to_string()));
+            }
+            self.i += 1;
+        }
+        Err(self.err("unterminated literal string".to_string()))
+    }
+
+    fn multiline_literal_string(&mut self) -> Result<String, Error> {
+        self.i += 3;
+        if self.i < self.s.len() && self.s[self.i] == b'\r' {
+            self.i += 1;
+            if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                self.i += 1;
+            }
+            self.line += 1;
+        } else if self.i < self.s.len() && self.s[self.i] == b'\n' {
+            self.i += 1;
+            self.line += 1;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        while self.i < self.s.len() {
+            if self.s[self.i] == b'\''
+                && self.i + 2 < self.s.len()
+                && self.s[self.i + 1] == b'\''
+                && self.s[self.i + 2] == b'\''
+            {
+                self.i += 3;
+                let mut extra = 0;
+                while extra < 2 && self.i < self.s.len() && self.s[self.i] == b'\'' {
+                    out.push(b'\'');
+                    self.i += 1;
+                    extra += 1;
+                }
+                return String::from_utf8(out)
+                    .map_err(|_| self.err("invalid UTF-8 in multi-line literal string".to_string()));
+            }
+            let b = self.s[self.i];
+            if b == b'\r' {
+                self.i += 1;
+                if self.i < self.s.len() && self.s[self.i] == b'\n' {
+                    self.i += 1;
+                }
+                self.line += 1;
+                out.push(b'\n');
+                continue;
+            }
+            if b == b'\n' {
+                self.line += 1;
+            }
+            out.push(b);
+            self.i += 1;
+        }
+        Err(self.err("unterminated multi-line literal string".to_string()))
+    }
+
+    fn escape(&mut self, out: &mut String) -> Result<(), Error> {
+        if self.i >= self.s.len() {
+            return Err(self.err("unterminated escape".to_string()));
+        }
+        let b = self.s[self.i];
+        self.i += 1;
+        match b {
+            b'b' => out.push('\u{0008}'),
+            b't' => out.push('\t'),
+            b'n' => out.push('\n'),
+            b'f' => out.push('\u{000C}'),
+            b'r' => out.push('\r'),
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'u' => out.push(self.hex_unicode(4)?),
+            b'U' => out.push(self.hex_unicode(8)?),
+            _ => return Err(self.err(format!("unknown escape '\\{}'", b as char))),
+        }
+        Ok(())
+    }
+
+    fn hex_unicode(&mut self, digits: usize) -> Result<char, Error> {
+        if self.i + digits > self.s.len() {
+            return Err(self.err("short unicode escape".to_string()));
+        }
+        let mut code: u32 = 0;
+        for _ in 0..digits {
+            let b = self.s[self.i];
+            self.i += 1;
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return Err(self.err("invalid hex digit in unicode escape".to_string())),
+            };
+            code = (code << 4) | d;
+        }
+        char::from_u32(code).ok_or_else(|| self.err("invalid unicode scalar value".to_string()))
+    }
+
+    fn next_utf8_char(&mut self) -> Result<char, Error> {
+        let rest = std::str::from_utf8(&self.s[self.i..])
+            .map_err(|_| self.err("invalid UTF-8".to_string()))?;
+        let ch = rest.chars().next().unwrap();
+        self.i += ch.len_utf8();
+        Ok(ch)
+    }
+
+    fn array(&mut self) -> Result<Value, Error> {
+        self.expect(b'[')?;
+        let mut items: Vec<Value> = Vec::new();
+        loop {
+            self.skip_ws_and_newlines();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(Value::Array(items));
+            }
+            items.push(self.value()?);
+            self.skip_ws_and_newlines();
+            if self.peek() == Some(b',') {
+                self.i += 1;
+                continue;
+            }
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(Value::Array(items));
+            }
+            return Err(self.err("expected ',' or ']' in array".to_string()));
+        }
+    }
+
+    fn inline_table(&mut self) -> Result<Value, Error> {
+        self.expect(b'{')?;
+        let mut t = Table::new();
+        t.explicit = true;
+        t.inline = true;
+        self.skip_space();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(Value::Table(t));
+        }
+        loop {
+            self.skip_space();
+            let line = self.line;
+            let key = self.key_path()?;
+            self.skip_space();
+            self.expect(b'=')?;
+            self.skip_space();
+            let val = self.value()?;
+            insert_dotted(&mut t, &key, val, line)?;
+            self.skip_space();
+            if self.peek() == Some(b',') {
+                self.i += 1;
+                self.skip_space();
+                // Allow trailing comma leniently? Standard TOML 1.0 forbids it;
+                // check for '}' if someone writes `{ a = 1, }`:
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(Value::Table(t));
+                }
+                continue;
+            }
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(Value::Table(t));
+            }
+            return Err(self.err("expected ',' or '}' in inline table".to_string()));
+        }
+    }
+
+    fn scalar(&mut self) -> Result<Value, Error> {
+        let start = self.i;
+        while self.i < self.s.len() {
+            let b = self.s[self.i];
+            if b == b' '
+                || b == b'\t'
+                || b == b'\r'
+                || b == b'\n'
+                || b == b'#'
+                || b == b','
+                || b == b']'
+                || b == b'}'
+            {
+                break;
+            }
+            self.i += 1;
+        }
+        let raw = std::str::from_utf8(&self.s[start..self.i])
+            .map_err(|_| self.err("invalid UTF-8 in value".to_string()))?;
+        if raw == "true" {
+            return Ok(Value::Boolean(true));
+        }
+        if raw == "false" {
+            return Ok(Value::Boolean(false));
+        }
+        if raw == "inf" || raw == "+inf" {
+            return Ok(Value::Float(f64::INFINITY));
+        }
+        if raw == "-inf" {
+            return Ok(Value::Float(f64::NEG_INFINITY));
+        }
+        if raw == "nan" || raw == "+nan" || raw == "-nan" {
+            return Ok(Value::Float(f64::NAN));
+        }
+        // Hex / octal / binary integer
+        if let Some(hex) = raw.strip_prefix("0x") {
+            let cleaned = strip_underscores(hex, self.line)?;
+            let n = i64::from_str_radix(cleaned.as_str(), 16)
+                .map_err(|_| self.err(format!("invalid hex integer '{}'", raw)))?;
+            return Ok(Value::Integer(n));
+        }
+        if let Some(oct) = raw.strip_prefix("0o") {
+            let cleaned = strip_underscores(oct, self.line)?;
+            let n = i64::from_str_radix(cleaned.as_str(), 8)
+                .map_err(|_| self.err(format!("invalid octal integer '{}'", raw)))?;
+            return Ok(Value::Integer(n));
+        }
+        if let Some(bin) = raw.strip_prefix("0b") {
+            let cleaned = strip_underscores(bin, self.line)?;
+            let n = i64::from_str_radix(cleaned.as_str(), 2)
+                .map_err(|_| self.err(format!("invalid binary integer '{}'", raw)))?;
+            return Ok(Value::Integer(n));
+        }
+        let cleaned = strip_underscores(raw, self.line)?;
+        if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
+            let x: f64 = cleaned
+                .parse()
+                .map_err(|_| self.err(format!("invalid float '{}'", raw)))?;
+            return Ok(Value::Float(x));
+        }
+        let n: i64 = cleaned
+            .parse()
+            .map_err(|_| self.err(format!("invalid value '{}'", raw)))?;
+        Ok(Value::Integer(n))
+    }
+}
+
+fn strip_underscores(s: &str, line: u32) -> Result<String, Error> {
+    if s.len() == 0 {
+        return Err(Error::at_line(line, "empty number".to_string()));
+    }
+    let bytes = s.as_bytes();
+    if bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
+        return Err(Error::at_line(
+            line,
+            format!("invalid underscore in number '{}'", s),
+        ));
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_u = false;
+    for b in bytes {
+        if *b == b'_' {
+            if prev_u {
+                return Err(Error::at_line(
+                    line,
+                    format!("consecutive underscores in number '{}'", s),
+                ));
+            }
+            prev_u = true;
+            continue;
+        }
+        prev_u = false;
+        out.push(*b as char);
+    }
+    Ok(out)
+}
+
+fn is_bare_key_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
