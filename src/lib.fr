@@ -24,7 +24,7 @@
 //! ```
 
 pub mod de;
-pub mod parser;
+mod parser;
 pub mod ser;
 pub mod value;
 

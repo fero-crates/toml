@@ -10,14 +10,14 @@ pub struct Error {
 }
 
 impl Error {
-    pub fn new(message: String) -> Error {
+    pub(crate) fn new(message: String) -> Error {
         Error {
             message,
             line: None,
         }
     }
 
-    pub fn at_line(line: u32, message: String) -> Error {
+    pub(crate) fn at_line(line: u32, message: String) -> Error {
         Error {
             message,
             line: Some(line),
@@ -183,7 +183,7 @@ impl Table {
         self.index_of(key).is_some()
     }
 
-    pub fn index_of(&self, key: &str) -> Option<usize> {
+    fn index_of(&self, key: &str) -> Option<usize> {
         for i in 0..self.keys.len() {
             if self.keys[i] == key {
                 return Some(i);
