@@ -1,6 +1,6 @@
 [package]
 name = "toml"
-version = "0.1.0"
+version = "0.1.1"
 description = "TOML 1.0 parser, serializer, and DOM with serde support"
 license = "MIT"
 repository = "https://github.com/fero-crates/toml"

@@ -83,7 +83,11 @@ fn resolve_mut<'a>(root: &'a mut Table, path: &[PathStep]) -> &'a mut Table {
     cur
 }
 
-fn ensure_header_table(root: &mut Table, path: &[String], line: u32) -> Result<Vec<PathStep>, Error> {
+fn ensure_header_table(
+    root: &mut Table,
+    path: &[String],
+    line: u32,
+) -> Result<Vec<PathStep>, Error> {
     let mut steps: Vec<PathStep> = Vec::new();
     ensure_header_rec(root, path, line, &mut steps)?;
     Ok(steps)
@@ -95,7 +99,7 @@ fn ensure_header_rec(
     line: u32,
     steps: &mut Vec<PathStep>,
 ) -> Result<(), Error> {
-    if path.len() == 0 {
+    if path.is_empty() {
         return Ok(());
     }
     let seg = &path[0];
@@ -113,10 +117,7 @@ fn ensure_header_rec(
             }
             if is_last {
                 if t.explicit {
-                    return Err(Error::at_line(
-                        line,
-                        format!("duplicate table [{}]", seg),
-                    ));
+                    return Err(Error::at_line(line, format!("duplicate table [{}]", seg)));
                 }
                 t.explicit = true;
             }
@@ -130,7 +131,7 @@ fn ensure_header_rec(
                     format!("'{}' is already an array of tables", seg),
                 ));
             }
-            if a.len() == 0 {
+            if a.is_empty() {
                 return Err(Error::at_line(line, format!("'{}' is an array", seg)));
             }
             let last_idx = a.len() - 1;
@@ -146,7 +147,11 @@ fn ensure_header_rec(
     }
 }
 
-fn ensure_array_table(root: &mut Table, path: &[String], line: u32) -> Result<Vec<PathStep>, Error> {
+fn ensure_array_table(
+    root: &mut Table,
+    path: &[String],
+    line: u32,
+) -> Result<Vec<PathStep>, Error> {
     let mut steps: Vec<PathStep> = Vec::new();
     ensure_array_rec(root, path, line, &mut steps)?;
     Ok(steps)
@@ -196,7 +201,7 @@ fn ensure_array_rec(
             ensure_array_rec(t, &path[1..], line, steps)
         }
         Value::Array(a) => {
-            if a.len() == 0 {
+            if a.is_empty() {
                 return Err(Error::at_line(line, format!("'{}' is an array", seg)));
             }
             let last_idx = a.len() - 1;
@@ -316,10 +321,12 @@ impl<'a> Parser<'a> {
             self.line += 1;
             return Ok(());
         }
-        Err(self.err(format!(
+        Err(self.err(
+            format!(
             "unexpected character '{}' at end of line",
             self.s[self.i] as char
-        )))
+        ),
+        ))
     }
 
     fn expect(&mut self, ch: u8) -> Result<(), Error> {
@@ -451,14 +458,10 @@ impl<'a> Parser<'a> {
                 self.i += 1;
                 // Line-ending backslash trims whitespace & newlines
                 let save = self.i;
-                while self.i < self.s.len()
-                    && (self.s[self.i] == b' ' || self.s[self.i] == b'\t')
-                {
+                while self.i < self.s.len() && (self.s[self.i] == b' ' || self.s[self.i] == b'\t') {
                     self.i += 1;
                 }
-                if self.i < self.s.len()
-                    && (self.s[self.i] == b'\n' || self.s[self.i] == b'\r')
-                {
+                if self.i < self.s.len() && (self.s[self.i] == b'\n' || self.s[self.i] == b'\r') {
                     while self.i < self.s.len() {
                         let c = self.s[self.i];
                         if c == b' ' || c == b'\t' {
@@ -548,8 +551,9 @@ impl<'a> Parser<'a> {
                     self.i += 1;
                     extra += 1;
                 }
-                return String::from_utf8(out)
-                    .map_err(|_| self.err("invalid UTF-8 in multi-line literal string".to_string()));
+                return String::from_utf8(out).map_err(|_| {
+                    self.err("invalid UTF-8 in multi-line literal string".to_string())
+                });
             }
             let b = self.s[self.i];
             if b == b'\r' {
@@ -748,7 +752,7 @@ impl<'a> Parser<'a> {
 }
 
 fn strip_underscores(s: &str, line: u32) -> Result<String, Error> {
-    if s.len() == 0 {
+    if s.is_empty() {
         return Err(Error::at_line(line, "empty number".to_string()));
     }
     let bytes = s.as_bytes();

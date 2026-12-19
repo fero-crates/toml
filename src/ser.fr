@@ -76,7 +76,7 @@ fn emit_table(table: &Table, prefix: &mut Vec<String>, out: &mut String) {
                 }
                 prefix.push(k.clone());
                 if sub.is_empty() || has_direct_entries(sub) {
-                    if out.len() > 0 && !out.ends_with("\n\n") {
+                    if !out.is_empty() && !out.ends_with("\n\n") {
                         out.push('\n');
                     }
                     out.push('[');
@@ -86,11 +86,11 @@ fn emit_table(table: &Table, prefix: &mut Vec<String>, out: &mut String) {
                 emit_table(sub, prefix, out);
                 prefix.pop();
             }
-            Value::Array(arr) if is_array_of_tables(arr) => {
+            Value::Array(arr) if is_array_of_tables(arr.as_slice()) => {
                 prefix.push(k.clone());
                 for elem in arr.iter() {
                     if let Value::Table(sub) = elem {
-                        if out.len() > 0 && !out.ends_with("\n\n") {
+                        if !out.is_empty() && !out.ends_with("\n\n") {
                             out.push('\n');
                         }
                         out.push_str("[[");
@@ -109,13 +109,13 @@ fn emit_table(table: &Table, prefix: &mut Vec<String>, out: &mut String) {
 fn is_section_value(v: &Value) -> bool {
     match v {
         Value::Table(t) => !t.inline,
-        Value::Array(arr) => is_array_of_tables(arr),
+        Value::Array(arr) => is_array_of_tables(arr.as_slice()),
         _ => false,
     }
 }
 
-fn is_array_of_tables(arr: &Vec<Value>) -> bool {
-    if arr.len() == 0 {
+fn is_array_of_tables(arr: &[Value]) -> bool {
+    if arr.is_empty() {
         return false;
     }
     for v in arr.iter() {
@@ -146,7 +146,7 @@ fn emit_key_path(path: &[String], out: &mut String) {
 }
 
 fn emit_key(k: &str, out: &mut String) {
-    if k.len() > 0 && is_bare_key(k) {
+    if !k.is_empty() && is_bare_key(k) {
         out.push_str(k);
     } else {
         emit_escaped_string(k, out);
@@ -174,7 +174,7 @@ fn emit_escaped_string(s: &str, out: &mut String) {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             c if (c as u32) < 0x20 || c as u32 == 0x7F => {
-                out.push_str(format!("\\u{:04X}", c as u32).as_str());
+                let _ = std::fmt::write(out, format_args!("\\u{:04X}", c as u32));
             }
             c => out.push(c),
         }
@@ -185,7 +185,9 @@ fn emit_escaped_string(s: &str, out: &mut String) {
 fn emit_inline_value(v: &Value, out: &mut String) {
     match v {
         Value::String(s) => emit_escaped_string(s.as_str(), out),
-        Value::Integer(n) => out.push_str(format!("{}", n).as_str()),
+        Value::Integer(n) => {
+            let _ = std::fmt::write(out, format_args!("{}", n));
+        }
         Value::Float(x) => {
             if x.is_nan() {
                 out.push_str("nan");
@@ -224,7 +226,7 @@ fn emit_inline_value(v: &Value, out: &mut String) {
                 out.push_str(" = ");
                 emit_inline_value(&t.vals[i], out);
             }
-            if t.keys.len() > 0 {
+            if !t.keys.is_empty() {
                 out.push(' ');
             }
             out.push('}');
@@ -311,7 +313,9 @@ impl Serializer for ValueSerializer {
         Ok(Value::Array(arr))
     }
     fn serialize_none(self) -> Result<Value, Error> {
-        Err(Error::new("TOML has no null value (omit None fields)".to_string()))
+        Err(Error::new(
+            "TOML has no null value (omit None fields)".to_string(),
+        ))
     }
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value, Error> {
         value.serialize(self)
@@ -473,10 +477,12 @@ impl SerializeMap for MapSer {
                 self.next_key = Some(s);
                 Ok(())
             }
-            other => Err(Error::new(format!(
+            other => Err(Error::new(
+                format!(
                 "TOML table keys must be strings, got {}",
                 other.type_str()
-            ))),
+            ),
+            )),
         }
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
@@ -631,7 +637,9 @@ impl Serializer for OptionAwareValueSerializer {
         idx: u32,
         variant: &'static str,
     ) -> Result<Option<Value>, Error> {
-        Ok(Some(ValueSerializer.serialize_unit_variant(name, idx, variant)?))
+        Ok(Some(
+            ValueSerializer.serialize_unit_variant(name, idx, variant)?,
+        ))
     }
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
@@ -658,7 +666,9 @@ impl Serializer for OptionAwareValueSerializer {
         Ok(OptSeqSer(ValueSerializer.serialize_tuple(len)?))
     }
     fn serialize_tuple_struct(self, name: &'static str, len: usize) -> Result<OptSeqSer, Error> {
-        Ok(OptSeqSer(ValueSerializer.serialize_tuple_struct(name, len)?))
+        Ok(OptSeqSer(
+            ValueSerializer.serialize_tuple_struct(name, len)?,
+        ))
     }
     fn serialize_tuple_variant(
         self,
@@ -753,7 +763,11 @@ struct OptStructSer(StructSer);
 impl SerializeStruct for OptStructSer {
     type Ok = Option<Value>;
     type Error = Error;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, k: &'static str, v: &T) -> Result<(), Error> {
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        k: &'static str,
+        v: &T,
+    ) -> Result<(), Error> {
         self.0.serialize_field(k, v)
     }
     fn end(self) -> Result<Option<Value>, Error> {
@@ -765,7 +779,11 @@ struct OptStructVariantSer(StructVariantSer);
 impl SerializeStructVariant for OptStructVariantSer {
     type Ok = Option<Value>;
     type Error = Error;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, k: &'static str, v: &T) -> Result<(), Error> {
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        k: &'static str,
+        v: &T,
+    ) -> Result<(), Error> {
         self.0.serialize_field(k, v)
     }
     fn end(self) -> Result<Option<Value>, Error> {
