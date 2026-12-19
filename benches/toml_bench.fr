@@ -1,0 +1,119 @@
+use std::bench::{Bencher, black_box};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    edition: String,
+    license: String,
+    keywords: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Server {
+    host: String,
+    port: u16,
+    workers: u32,
+    tls: bool,
+    timeout_secs: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Config {
+    package: Package,
+    server: Server,
+}
+
+fn small_toml() -> &'static str {
+    r#"
+[package]
+name = "fero-service"
+version = "0.8.0"
+edition = "2026"
+license = "MIT"
+keywords = ["web", "api", "async", "fero"]
+
+[server]
+host = "127.0.0.1"
+port = 8080
+workers = 8
+tls = true
+timeout_secs = 30.5
+"#
+}
+
+fn medium_toml(sections: usize) -> String {
+    let mut s = String::with_capacity(sections * 220);
+    s.push_str(small_toml());
+    for i in 0..sections {
+        s.push_str(
+            format!(
+                "\n[services.worker_{}]\nname = \"worker-{}\"\nport = {}\nenabled = {}\nretries = {}\ntags = [\"prod\", \"tier-{}\", \"region-{}\"]\n",
+                i,
+                i,
+                9000 + i,
+                if i % 4 != 0 { "true" } else { "false" },
+                (i % 5) + 1,
+                i % 3,
+                i % 6
+            )
+            .as_str(),
+        );
+    }
+    s
+}
+
+#[bench]
+fn bench_parse_dom_small(b: &mut Bencher) {
+    let src = small_toml();
+    b.set_bytes(src.len() as u64);
+    b.iter(|| {
+        let tbl = toml::parse(black_box(src)).unwrap();
+        black_box(tbl.len())
+    });
+}
+
+#[bench]
+fn bench_parse_dom_medium(b: &mut Bencher) {
+    let src = medium_toml(50);
+    b.set_bytes(src.len() as u64);
+    b.iter(|| {
+        let tbl = toml::parse(black_box(src.as_str())).unwrap();
+        black_box(tbl.len())
+    });
+}
+
+#[bench]
+fn bench_deserialize_struct_small(b: &mut Bencher) {
+    let src = small_toml();
+    b.set_bytes(src.len() as u64);
+    b.iter(|| {
+        let cfg: Config = toml::from_str(black_box(src)).unwrap();
+        black_box(cfg.server.port)
+    });
+}
+
+#[bench]
+fn bench_serialize_struct_small(b: &mut Bencher) {
+    let cfg: Config = toml::from_str(small_toml()).unwrap();
+    let sample = toml::to_string(&cfg).unwrap();
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = toml::to_string(black_box(&cfg)).unwrap();
+        black_box(out.len())
+    });
+}
+
+#[bench]
+fn bench_format_table_medium(b: &mut Bencher) {
+    let src = medium_toml(50);
+    let tbl = toml::parse(src.as_str()).unwrap();
+    let sample = toml::format_table(&tbl);
+    b.set_bytes(sample.len() as u64);
+    b.iter(|| {
+        let out = toml::format_table(black_box(&tbl));
+        black_box(out.len())
+    });
+}
