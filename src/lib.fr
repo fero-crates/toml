@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! TOML 1.0 parser, serializer, ordered DOM (`Table` / `Value`), and `serde`
 //! integration.
 //!

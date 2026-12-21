@@ -170,10 +170,12 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
             Value::String(s) => visitor.visit_enum(UnitEnumAccess { variant: s }),
             Value::Table(mut t) => {
                 if t.keys.len() != 1 {
-                    return Err(Error::new(format!(
+                    return Err(Error::new(
+                        format!(
                         "expected single-key table for enum, got {} keys",
                         t.keys.len()
-                    )));
+                    ),
+                    ));
                 }
                 let k = t.keys.remove(0);
                 let v = t.vals.remove(0);
@@ -182,10 +184,12 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
                     value: v,
                 })
             }
-            other => Err(Error::new(format!(
+            other => Err(Error::new(
+                format!(
                 "expected string or table for enum, got {}",
                 other.type_str()
-            ))),
+            ),
+            )),
         }
     }
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -276,17 +280,23 @@ impl<'de> VariantAccess<'de> for UnitVariantAccess {
         Ok(())
     }
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _seed: T) -> Result<T::Value, Error> {
-        Err(Error::new("expected newtype variant, got unit string".to_string()))
+        Err(Error::new(
+            "expected newtype variant, got unit string".to_string(),
+        ))
     }
     fn tuple_variant<V: Visitor<'de>>(self, _len: usize, _visitor: V) -> Result<V::Value, Error> {
-        Err(Error::new("expected tuple variant, got unit string".to_string()))
+        Err(Error::new(
+            "expected tuple variant, got unit string".to_string(),
+        ))
     }
     fn struct_variant<V: Visitor<'de>>(
         self,
         _fields: &'static [&'static str],
         _visitor: V,
     ) -> Result<V::Value, Error> {
-        Err(Error::new("expected struct variant, got unit string".to_string()))
+        Err(Error::new(
+            "expected struct variant, got unit string".to_string(),
+        ))
     }
 }
 
