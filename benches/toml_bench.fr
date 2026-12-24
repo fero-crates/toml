@@ -110,10 +110,10 @@ fn bench_serialize_struct_small(b: &mut Bencher) {
 fn bench_format_table_medium(b: &mut Bencher) {
     let src = medium_toml(50);
     let tbl = toml::parse(src.as_str()).unwrap();
-    let sample = toml::format_table(&tbl);
+    let sample = tbl.to_toml_string();
     b.set_bytes(sample.len() as u64);
     b.iter(|| {
-        let out = toml::format_table(black_box(&tbl));
+        let out = black_box(&tbl).to_toml_string();
         black_box(out.len())
     });
 }

@@ -1,4 +1,4 @@
-//! TOML serialization: `format_table`, `format_value`, and `serde::Serializer`.
+//! TOML serialization via `serde::Serializer` and DOM formatting.
 
 use std::fmt;
 
@@ -15,12 +15,12 @@ impl ser::Error for Error {
     }
 }
 
-/// Serializes any [`Serialize`] value into a [`Value`].
+/// Serializes any `Serialize` value into a [`Value`].
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
     value.serialize(ValueSerializer)
 }
 
-/// Serializes any [`Serialize`] struct or map as a TOML document string.
+/// Serializes any `Serialize` struct or map as a TOML document string.
 pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
     let v = to_value(value)?;
     match v {
@@ -37,7 +37,7 @@ pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String, Erro
 }
 
 /// Formats a [`Table`] as a complete TOML document.
-pub fn format_table(table: &Table) -> String {
+pub(crate) fn format_table(table: &Table) -> String {
     let mut out = String::new();
     let mut prefix: Vec<String> = Vec::new();
     emit_table(table, &mut prefix, &mut out);
@@ -45,7 +45,7 @@ pub fn format_table(table: &Table) -> String {
 }
 
 /// Formats a single [`Value`] in inline TOML syntax.
-pub fn format_value(v: &Value) -> String {
+pub(crate) fn format_value(v: &Value) -> String {
     let mut out = String::new();
     emit_inline_value(v, &mut out);
     out

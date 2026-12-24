@@ -449,4 +449,20 @@ name = "second"
         let decoded: Doc = from_str(encoded.as_str()).unwrap();
         assert_eq!(decoded, doc);
     }
+
+    #[test]
+    fn to_toml_string_methods() {
+        let mut table = Table::new();
+        table.insert("name".to_string(), Value::String("demo".to_string()));
+        table.insert("port".to_string(), Value::Integer(8080));
+        let rendered = table.to_toml_string();
+        assert_eq!(rendered, "name = \"demo\"\nport = 8080\n");
+        assert_eq!(parse(rendered.as_str()).unwrap(), table);
+
+        assert_eq!(Value::Boolean(true).to_toml_string(), "true");
+        assert_eq!(
+            Value::Array(vec![Value::Integer(1), Value::Integer(2)]).to_toml_string(),
+            "[1, 2]"
+        );
+    }
 }

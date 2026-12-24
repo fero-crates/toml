@@ -25,12 +25,12 @@
 //! let encoded = toml::to_string(&cfg).unwrap();
 //! ```
 
-pub mod de;
+mod de;
 mod parser;
-pub mod ser;
-pub mod value;
+mod ser;
+mod value;
 
 pub use de::{from_str, from_value};
 pub use parser::parse;
-pub use ser::{format_table, format_value, to_string, to_string_pretty, to_value};
+pub use ser::{to_string, to_string_pretty, to_value};
 pub use value::{Error, Table, Value};

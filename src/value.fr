@@ -136,6 +136,20 @@ impl Value {
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.as_table().and_then(|t| t.get(key))
     }
+
+    /// Formats this value in inline TOML syntax.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use toml::Value;
+    ///
+    /// assert_eq!(Value::Integer(42).to_toml_string(), "42");
+    /// assert_eq!(Value::String("hello".to_string()).to_toml_string(), "\"hello\"");
+    /// ```
+    pub fn to_toml_string(&self) -> String {
+        crate::ser::format_value(self)
+    }
 }
 
 /// An insertion-ordered TOML table preserving source line numbers for keys.
@@ -273,5 +287,21 @@ impl Table {
             out.push((self.keys[i].as_str(), &self.vals[i]));
         }
         out
+    }
+
+    /// Formats this table as a complete TOML document string.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use toml::{Table, Value};
+    ///
+    /// let mut table = Table::new();
+    /// table.insert("name".to_string(), Value::String("demo".to_string()));
+    /// table.insert("port".to_string(), Value::Integer(8080));
+    /// assert_eq!(table.to_toml_string(), "name = \"demo\"\nport = 8080\n");
+    /// ```
+    pub fn to_toml_string(&self) -> String {
+        crate::ser::format_table(self)
     }
 }
