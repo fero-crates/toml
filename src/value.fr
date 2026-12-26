@@ -5,10 +5,8 @@ use std::fmt;
 /// Error returned when parsing, deserializing, or serializing TOML.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
-    /// Human-readable description of the error.
-    pub message: String,
-    /// Optional 1-based source line number where the error occurred.
-    pub line: Option<u32>,
+    message: String,
+    line: Option<u32>,
 }
 
 impl Error {
@@ -25,6 +23,16 @@ impl Error {
             line: Some(line),
         }
     }
+
+    /// Returns the human-readable description of the error.
+    pub fn message(&self) -> &str {
+        self.message.as_str()
+    }
+
+    /// Returns the 1-based source line number where the error occurred, if known.
+    pub fn line(&self) -> Option<u32> {
+        self.line
+    }
 }
 
 impl fmt::Display for Error {
@@ -39,6 +47,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A TOML value.
+///
+/// `Display` formats the value in inline TOML syntax (as [`Value::to_toml_string`]).
+/// `FromStr` parses a TOML document into [`Value::Table`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     /// A TOML string value.
@@ -152,12 +163,72 @@ impl Value {
     }
 }
 
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.to_toml_string().as_str())
+    }
+}
+
+impl std::str::FromStr for Value {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Value, Error> {
+        Ok(Value::Table(crate::parser::parse(s)?))
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Value {
+        Value::Boolean(v)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Value {
+        Value::Integer(v)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Value {
+        Value::Float(v)
+    }
+}
+
+impl<'a> From<&'a str> for Value {
+    fn from(v: &'a str) -> Value {
+        Value::String(v.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Value {
+        Value::String(v)
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(v: Vec<Value>) -> Value {
+        Value::Array(v)
+    }
+}
+
+impl From<Table> for Value {
+    fn from(v: Table) -> Value {
+        Value::Table(v)
+    }
+}
+
 /// An insertion-ordered TOML table preserving source line numbers for keys.
+///
+/// `Display` formats the table as a TOML document (as [`Table::to_toml_string`]).
+/// `FromStr` parses a TOML document via [`parse`](crate::parse).
 #[derive(Clone, Debug)]
 pub struct Table {
     pub(crate) keys: Vec<String>,
     pub(crate) vals: Vec<Value>,
     pub(crate) lines: Vec<u32>,
+    pub(crate) aot: Vec<bool>,
     pub(crate) explicit: bool,
     pub(crate) inline: bool,
 }
@@ -187,6 +258,20 @@ impl PartialEq for Table {
     }
 }
 
+impl fmt::Display for Table {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.to_toml_string().as_str())
+    }
+}
+
+impl std::str::FromStr for Table {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Table, Error> {
+        crate::parser::parse(s)
+    }
+}
+
 impl Table {
     /// Creates an empty [`Table`].
     pub fn new() -> Table {
@@ -194,6 +279,7 @@ impl Table {
             keys: Vec::new(),
             vals: Vec::new(),
             lines: Vec::new(),
+            aot: Vec::new(),
             explicit: false,
             inline: false,
         }
@@ -257,12 +343,14 @@ impl Table {
     /// Inserts `key` and `value` into the table, returning the previous value if `key` existed.
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
         if let Some(i) = self.index_of(key.as_str()) {
+            self.aot[i] = false;
             let old = std::mem::replace(&mut self.vals[i], value);
             return Some(old);
         }
         self.keys.push(key);
         self.vals.push(value);
         self.lines.push(0);
+        self.aot.push(false);
         None
     }
 
@@ -270,6 +358,18 @@ impl Table {
         self.keys.push(key);
         self.vals.push(value);
         self.lines.push(line);
+        self.aot.push(false);
+    }
+
+    pub(crate) fn push_aot(&mut self, key: String, value: Value, line: u32) {
+        self.keys.push(key);
+        self.vals.push(value);
+        self.lines.push(line);
+        self.aot.push(true);
+    }
+
+    pub(crate) fn is_aot(&self, key: &str) -> bool {
+        self.index_of(key).map_or(false, |i| self.aot[i])
     }
 
     /// Removes `key` from the table, returning its value if it was present.
@@ -277,16 +377,37 @@ impl Table {
         let idx = self.index_of(key)?;
         self.keys.remove(idx);
         self.lines.remove(idx);
+        self.aot.remove(idx);
         Some(self.vals.remove(idx))
     }
 
-    /// Iterates `(key, value)` pairs in insertion order.
-    pub fn entries(&self) -> Vec<(&str, &Value)> {
-        let mut out: Vec<(&str, &Value)> = Vec::with_capacity(self.keys.len());
-        for i in 0..self.keys.len() {
-            out.push((self.keys[i].as_str(), &self.vals[i]));
+    /// Returns a zero-allocation iterator over `(&str, &Value)` pairs in insertion order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use toml::{Table, Value};
+    ///
+    /// let mut table = Table::new();
+    /// table.insert("a".to_string(), Value::Integer(1));
+    /// table.insert("b".to_string(), Value::Integer(2));
+    /// let keys: Vec<&str> = table.iter().map(|(k, _)| k).collect();
+    /// assert_eq!(keys, vec!["a", "b"]);
+    /// ```
+    pub fn iter<'a>(&'a self) -> TableIter<'a> {
+        TableIter {
+            keys: self.keys.as_slice(),
+            vals: self.vals.as_slice(),
+            front: 0,
+            back: self.keys.len(),
         }
-        out
+    }
+
+    /// Collects `(key, value)` pairs into a `Vec` in insertion order.
+    ///
+    /// Prefer [`Table::iter`] when you do not need a `Vec`.
+    pub fn entries(&self) -> Vec<(&str, &Value)> {
+        self.iter().collect()
     }
 
     /// Formats this table as a complete TOML document string.
@@ -303,5 +424,128 @@ impl Table {
     /// ```
     pub fn to_toml_string(&self) -> String {
         crate::ser::format_table(self)
+    }
+}
+
+/// Zero-allocation borrowing iterator over the `(key, value)` entries of a [`Table`].
+#[derive(Clone, Debug)]
+pub struct TableIter<'a> {
+    keys: &'a [String],
+    vals: &'a [Value],
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for TableIter<'a> {
+    type Item = (&'a str, &'a Value);
+
+    fn next(&mut self) -> Option<(&'a str, &'a Value)> {
+        if self.front == self.back {
+            return None;
+        }
+        let i = self.front;
+        self.front += 1;
+        Some((self.keys[i].as_str(), &self.vals[i]))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back - self.front;
+        (rem, Some(rem))
+    }
+}
+
+impl<'a> DoubleEndedIterator for TableIter<'a> {
+    fn next_back(&mut self) -> Option<(&'a str, &'a Value)> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some((self.keys[self.back].as_str(), &self.vals[self.back]))
+    }
+}
+
+impl<'a> ExactSizeIterator for TableIter<'a> {}
+
+/// Owning iterator over the `(key, value)` entries of a [`Table`].
+pub struct TableIntoIter {
+    keys: std::vec::IntoIter<String>,
+    vals: std::vec::IntoIter<Value>,
+}
+
+impl Iterator for TableIntoIter {
+    type Item = (String, Value);
+
+    fn next(&mut self) -> Option<(String, Value)> {
+        Some((self.keys.next()?, self.vals.next()?))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for TableIntoIter {
+    fn next_back(&mut self) -> Option<(String, Value)> {
+        Some((self.keys.next_back()?, self.vals.next_back()?))
+    }
+}
+
+impl ExactSizeIterator for TableIntoIter {}
+
+impl<'a> IntoIterator for &'a Table {
+    type Item = (&'a str, &'a Value);
+    type IntoIter = TableIter<'a>;
+
+    fn into_iter(self) -> TableIter<'a> {
+        self.iter()
+    }
+}
+
+impl IntoIterator for Table {
+    type Item = (String, Value);
+    type IntoIter = TableIntoIter;
+
+    fn into_iter(self) -> TableIntoIter {
+        TableIntoIter {
+            keys: self.keys.into_iter(),
+            vals: self.vals.into_iter(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_display_from_str_and_iter() {
+        let table: Table = "a = 1\nb = \"two\"\n".parse().unwrap();
+        assert_eq!(table.to_string(), "a = 1\nb = \"two\"\n");
+
+        let pairs: Vec<(&str, &Value)> = table.iter().collect();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "a");
+        assert_eq!(pairs[1].0, "b");
+
+        let rev_keys: Vec<&str> = table.iter().rev().map(|(k, _)| k).collect();
+        assert_eq!(rev_keys, vec!["b", "a"]);
+
+        let owned: Vec<(String, Value)> = table.into_iter().collect();
+        assert_eq!(owned.len(), 2);
+        assert_eq!(owned[0].0, "a");
+    }
+
+    #[test]
+    fn value_display_and_from_str() {
+        let val: Value = "k = 42\n".parse().unwrap();
+        assert_eq!(val.get("k").and_then(|v| v.as_integer()), Some(42));
+        assert_eq!(Value::Integer(42).to_string(), "42");
+    }
+
+    #[test]
+    fn error_accessors() {
+        let err = crate::parse("a = [").unwrap_err();
+        assert_eq!(err.line(), Some(1));
+        assert!(!err.message().is_empty());
     }
 }

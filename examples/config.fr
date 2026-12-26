@@ -1,0 +1,68 @@
+//! Parsing, inspecting, and serializing a `fero.toml`-style manifest.
+
+use serde::{Deserialize, Serialize};
+use toml::Table;
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Package {
+    name: String,
+    version: String,
+    license: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct BinaryTarget {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Manifest {
+    package: Package,
+    dependencies: Table,
+    bin: Vec<BinaryTarget>,
+}
+
+fn main() {
+    let source = r#"
+[package]
+name = "web-demo"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+http = "0.2"
+toml = "0.2"
+
+[[bin]]
+name = "server"
+path = "src/bin/server.fr"
+
+[[bin]]
+name = "migrate"
+path = "src/bin/migrate.fr"
+"#;
+
+    // 1. Inspect the ordered DOM with line numbers.
+    let dom = toml::parse(source).unwrap();
+    let pkg = dom.table("package").unwrap();
+    println!(
+        "Package {} v{} (defined on line {})",
+        pkg.str("name").unwrap(),
+        pkg.str("version").unwrap(),
+        pkg.line("name"),
+    );
+    for (dep, spec) in dom.table("dependencies").unwrap().iter() {
+        println!("  dependency {} = {}", dep, spec);
+    }
+
+    // 2. Deserialize into strongly typed structs and serialize back to TOML.
+    let manifest: Manifest = toml::from_str(source).unwrap();
+    assert_eq!(manifest.bin.len(), 2);
+
+    let rendered = toml::to_string(&manifest).unwrap();
+    println!("\nRendered TOML:\n{}", rendered);
+
+    let reparsed: Manifest = toml::from_str(rendered.as_str()).unwrap();
+    assert_eq!(reparsed, manifest);
+}

@@ -1,0 +1,250 @@
+//! Integration tests for the `toml` crate.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Package {
+    name: String,
+    version: String,
+    edition: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Target {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Manifest {
+    package: Package,
+    #[serde(default)]
+    bin: Vec<Target>,
+    metadata: Option<Table>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+enum Mode {
+    Fast,
+    Bounded(u32),
+    Range(i64, i64),
+    Custom { label: String, retries: u8 },
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct ModeWrap {
+    mode: Mode,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Marker;
+
+#[test]
+fn parse_and_inspect_dom() {
+    let src = r#"
+# Manifest header
+title = "TOML \u0041\U00000042"
+literal = 'no\nescapes'
+multi = """
+first line \
+  joined
+second line"""
+multi_lit = '''
+raw\tline'''
+dec = 1_000
+neg = -42
+hex = 0x1F_90
+oct = 0o755
+bin = 0b1100_0011
+flt = 3.5e1
+inf_val = inf
+neg_inf = -inf
+nan_val = nan
+ok = true
+empty_inline = {}
+inline = { x = 1, y = "two" }
+a.b.c = 99
+
+[[plugins]]
+name = "fmt"
+
+[[plugins]]
+name = "lint"
+"#;
+
+    let table: Table = src.parse().unwrap();
+    assert_eq!(table.str("title"), Some("TOML AB"));
+    assert_eq!(table.str("literal"), Some("no\\nescapes"));
+    assert_eq!(table.str("multi"), Some("first line joined\nsecond line"));
+    assert_eq!(table.str("multi_lit"), Some("raw\\tline"));
+    assert_eq!(table.get("dec").and_then(|v| v.as_integer()), Some(1000));
+    assert_eq!(table.get("neg").and_then(|v| v.as_integer()), Some(-42));
+    assert_eq!(table.get("hex").and_then(|v| v.as_integer()), Some(8080));
+    assert_eq!(table.get("oct").and_then(|v| v.as_integer()), Some(0o755));
+    assert_eq!(table.get("bin").and_then(|v| v.as_integer()), Some(0b11000011));
+    assert_eq!(table.get("flt").and_then(|v| v.as_float()), Some(35.0));
+    assert!(table.get("inf_val").and_then(|v| v.as_float()).unwrap().is_infinite());
+    assert!(table.get("neg_inf").and_then(|v| v.as_float()).unwrap().is_infinite());
+    assert!(table.get("nan_val").and_then(|v| v.as_float()).unwrap().is_nan());
+    assert_eq!(table.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(table.table("empty_inline").unwrap().len(), 0);
+    assert_eq!(table.table("inline").and_then(|t| t.str("y")), Some("two"));
+    assert_eq!(
+        table
+            .table("a")
+            .and_then(|t| t.table("b"))
+            .and_then(|t| t.get("c"))
+            .and_then(|v| v.as_integer()),
+        Some(99)
+    );
+    assert!(table.line("title") > 0);
+
+    let plugins = table.get("plugins").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(plugins.len(), 2);
+    assert_eq!(plugins[0].get("name").and_then(|v| v.as_str()), Some("fmt"));
+    assert_eq!(plugins[1].get("name").and_then(|v| v.as_str()), Some("lint"));
+
+    let keys: Vec<&str> = table.iter().map(|(k, _)| k).collect();
+    assert_eq!(keys[0], "title");
+    assert_eq!(table.entries().len(), table.len());
+}
+
+#[test]
+fn display_and_from_str_round_trip() {
+    let mut t = Table::new();
+    t.insert("name".to_string(), Value::from("demo"));
+    t.insert("count".to_string(), Value::from(7i64));
+    t.insert("empty".to_string(), Value::Table(Table::new()));
+
+    let text = t.to_string();
+    let parsed: Table = text.parse().unwrap();
+    assert_eq!(parsed, t);
+
+    let val: Value = text.parse().unwrap();
+    assert_eq!(val.get("name").and_then(|v| v.as_str()), Some("demo"));
+    assert_eq!(Value::Table(Table::new()).to_string(), "{}");
+}
+
+#[test]
+fn serde_manifest_round_trip() {
+    let mut meta = Table::new();
+    meta.insert("ci".to_string(), Value::from(true));
+    meta.insert("retries".to_string(), Value::from(3i64));
+
+    let manifest = Manifest {
+        package: Package {
+            name: "app".to_string(),
+            version: "0.2.0".to_string(),
+            edition: None,
+        },
+        bin: vec![
+            Target {
+                name: "server".to_string(),
+                path: "src/bin/server.fr".to_string(),
+            },
+            Target {
+                name: "cli".to_string(),
+                path: "src/bin/cli.fr".to_string(),
+            },
+        ],
+        metadata: Some(meta),
+    };
+
+    let encoded = toml::to_string_pretty(&manifest).unwrap();
+    let decoded: Manifest = toml::from_str(encoded.as_str()).unwrap();
+    assert_eq!(decoded, manifest);
+
+    let val = toml::to_value(&manifest).unwrap();
+    let from_val: Manifest = toml::from_value(val).unwrap();
+    assert_eq!(from_val, manifest);
+}
+
+#[test]
+fn serde_enums_and_unit_structs() {
+    for mode in [
+        Mode::Fast,
+        Mode::Bounded(16),
+        Mode::Range(-5, 5),
+        Mode::Custom {
+            label: "prod".to_string(),
+            retries: 3,
+        },
+    ] {
+        let wrap = ModeWrap { mode };
+        let s = toml::to_string(&wrap).unwrap();
+        let back: ModeWrap = toml::from_str(s.as_str()).unwrap();
+        assert_eq!(back, wrap);
+    }
+
+    let marker_val = toml::to_value(&Marker).unwrap();
+    assert_eq!(marker_val.to_toml_string(), "{}");
+    let marker: Marker = toml::from_value(marker_val).unwrap();
+    assert_eq!(marker, Marker);
+
+    assert!(toml::from_value::<Marker>(Value::Integer(1)).is_err());
+    assert!(toml::from_value::<()>(Value::String("bad".to_string())).is_err());
+}
+
+#[test]
+fn serde_scalar_map_keys() {
+    let mut by_id: BTreeMap<u32, String> = BTreeMap::new();
+    by_id.insert(1, "alpha".to_string());
+    by_id.insert(2, "beta".to_string());
+    let encoded = toml::to_string(&by_id).unwrap();
+    let decoded: BTreeMap<u32, String> = toml::from_str(encoded.as_str()).unwrap();
+    assert_eq!(decoded, by_id);
+
+    let mut by_flag: BTreeMap<bool, i64> = BTreeMap::new();
+    by_flag.insert(false, 0);
+    by_flag.insert(true, 1);
+    let encoded = toml::to_string(&by_flag).unwrap();
+    let decoded: BTreeMap<bool, i64> = toml::from_str(encoded.as_str()).unwrap();
+    assert_eq!(decoded, by_flag);
+}
+
+#[test]
+fn toml_1_0_error_cases() {
+    // Recursion depth limits
+    let mut deep = String::from("a = ");
+    for _ in 0..140 {
+        deep.push('[');
+    }
+    for _ in 0..140 {
+        deep.push(']');
+    }
+    let err = toml::parse(deep.as_str()).unwrap_err();
+    assert_eq!(err.line(), Some(1));
+    assert!(!err.message().is_empty());
+
+    // Invalid numbers
+    for bad in [
+        "x = 0x-1", "x = 0o-7", "x = 0b-1", "x = 01", "x = +01", "x = 01.5", "x = .5", "x = 5.",
+    ] {
+        assert!(toml::parse(bad).is_err(), "expected error for: {}", bad);
+    }
+
+    // Control characters, trailing commas in inline tables, static array append
+    assert!(toml::parse("s = \"a\u{0000}b\"").is_err());
+    assert!(toml::parse("s = 'a\u{001F}b'").is_err());
+    assert!(toml::parse("t = { a = 1, }").is_err());
+    assert!(toml::parse("a = [1, 2]\n[[a]]\nx = 1\n").is_err());
+
+    // Duplicate keys, duplicate tables, extending inline table
+    assert!(toml::parse("a = 1\na = 2\n").is_err());
+    assert!(toml::parse("[a]\nx = 1\n[a]\ny = 2\n").is_err());
+    assert!(toml::parse("a = { x = 1 }\n[a]\ny = 2\n").is_err());
+}
+
+#[test]
+fn large_string_parses_linearly() {
+    let mut doc = String::from("big = \"");
+    for _ in 0..4000 {
+        doc.push_str("héllo_world_");
+    }
+    doc.push('"');
+    let t = toml::parse(doc.as_str()).unwrap();
+    assert_eq!(t.str("big").unwrap().len(), 4000 * "héllo_world_".len());
+}

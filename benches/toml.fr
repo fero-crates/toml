@@ -1,0 +1,90 @@
+//! Benchmarks for parsing, deserializing, and serializing TOML documents.
+
+use std::bench::{Bencher, black_box};
+
+use serde::{Deserialize, Serialize};
+
+const SAMPLE: &str = r#"
+[package]
+name = "demo-service"
+version = "1.4.2"
+description = "Sample service manifest for TOML benchmarking"
+license = "MIT"
+authors = ["Alice <alice@example.com>", "Bob <bob@example.com>"]
+keywords = ["http", "config", "service", "toml"]
+
+[server]
+host = "0.0.0.0"
+port = 8080
+workers = 8
+tls = true
+timeout_secs = 30.5
+
+[[routes]]
+path = "/health"
+method = "GET"
+timeout_ms = 250
+
+[[routes]]
+path = "/api/v1/items"
+method = "POST"
+timeout_ms = 2000
+
+[[routes]]
+path = "/api/v1/users"
+method = "GET"
+timeout_ms = 1000
+"#;
+
+#[derive(Serialize, Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    description: String,
+    license: String,
+    authors: Vec<String>,
+    keywords: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Server {
+    host: String,
+    port: u16,
+    workers: u32,
+    tls: bool,
+    timeout_secs: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Route {
+    path: String,
+    method: String,
+    timeout_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Config {
+    package: Package,
+    server: Server,
+    routes: Vec<Route>,
+}
+
+#[bench]
+fn bench_parse_dom(b: &mut Bencher) {
+    b.set_bytes(SAMPLE.len() as u64);
+    b.iter(|| black_box(toml::parse(black_box(SAMPLE)).unwrap()));
+}
+
+#[bench]
+fn bench_from_str(b: &mut Bencher) {
+    b.set_bytes(SAMPLE.len() as u64);
+    b.iter(|| black_box(toml::from_str::<Config>(black_box(SAMPLE)).unwrap()));
+}
+
+#[bench]
+fn bench_to_string(b: &mut Bencher) {
+    let cfg: Config = toml::from_str(SAMPLE).unwrap();
+    let encoded = toml::to_string(&cfg).unwrap();
+    b.set_bytes(encoded.len() as u64);
+    b.iter(|| black_box(toml::to_string(black_box(&cfg)).unwrap()));
+}

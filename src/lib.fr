@@ -1,12 +1,18 @@
 #![deny(missing_docs)]
 
-//! TOML 1.0 parser, serializer, ordered DOM (`Table` / `Value`), and `serde`
+//! TOML 1.0 parser, serializer, ordered DOM ([`Table`] / [`Value`]), and `serde`
 //! integration.
+//!
+//! Supports TOML 1.0 tables, arrays of tables (`[[items]]`), inline tables,
+//! dotted keys, basic/literal/multi-line strings, integers (decimal, hex,
+//! octal, binary), floats (including `inf` and `nan`), and booleans. TOML
+//! datetime literals are not currently represented in [`Value`].
 //!
 //! # Quick Start
 //!
-//! ```ignore
+//! ```
 //! use serde::{Deserialize, Serialize};
+//! use toml;
 //!
 //! #[derive(Serialize, Deserialize, Debug, PartialEq)]
 //! struct Config {
@@ -22,7 +28,12 @@
 //! "#;
 //!
 //! let cfg: Config = toml::from_str(text).unwrap();
+//! assert_eq!(cfg.name, "demo");
+//! assert_eq!(cfg.port, 8080);
+//!
 //! let encoded = toml::to_string(&cfg).unwrap();
+//! let round_tripped: Config = toml::from_str(encoded.as_str()).unwrap();
+//! assert_eq!(round_tripped, cfg);
 //! ```
 
 mod de;
@@ -33,4 +44,4 @@ mod value;
 pub use de::{from_str, from_value};
 pub use parser::parse;
 pub use ser::{to_string, to_string_pretty, to_value};
-pub use value::{Error, Table, Value};
+pub use value::{Error, Table, TableIntoIter, TableIter, Value};
