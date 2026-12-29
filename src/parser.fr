@@ -2,7 +2,8 @@
 
 use crate::value::{Error, Table, Value};
 
-/// Maximum nesting depth for arrays, inline tables, and dotted keys.
+/// Maximum nesting depth of a value: the parts of the table's header and of
+/// the key, and the arrays and inline tables around it, together.
 const MAX_DEPTH: usize = 128;
 
 /// Parses a TOML 1.0 document into a root [`Table`].
@@ -11,7 +12,8 @@ const MAX_DEPTH: usize = 128;
 ///
 /// Fails when `text` is not valid TOML, contains duplicate keys or tables,
 /// attempts to extend an inline table or static array, or exceeds the maximum
-/// nesting depth (128).
+/// nesting depth (128 for the parts of the header and of the key, the arrays
+/// and the inline tables around a value together).
 ///
 /// # Examples
 ///
@@ -32,9 +34,12 @@ pub fn parse(text: &str) -> Result<Table, Error> {
     // Current table header path (empty = root). Each step is either a table
     // key or an array-of-tables index (handled via `cur_path`).
     let mut cur_path: Vec<PathStep> = Vec::new();
+    // Counts the headers, to tell the dotted keys of one section from those
+    // of an earlier one.
+    let mut section: u32 = 1;
 
     loop {
-        p.skip_ws_and_newlines();
+        p.skip_ws_and_newlines()?;
         if p.i >= p.s.len() {
             break;
         }
@@ -52,6 +57,7 @@ pub fn parse(text: &str) -> Result<Table, Error> {
                 p.expect(b']')?;
             }
             p.end_of_line()?;
+            section += 1;
             cur_path = if is_array {
                 ensure_array_table(&mut root, &path, line)?
             } else {
@@ -63,10 +69,14 @@ pub fn parse(text: &str) -> Result<Table, Error> {
         p.skip_space();
         p.expect(b'=')?;
         p.skip_space();
-        let val = p.value(0)?;
+        let depth = cur_path.len() + key.len();
+        if depth > MAX_DEPTH {
+            return Err(p.too_deep());
+        }
+        let val = p.value(depth - 1)?;
         p.end_of_line()?;
         let cur = resolve_mut(&mut root, &cur_path);
-        insert_dotted(cur, &key, val, line)?;
+        insert_dotted(cur, &key, val, line, section)?;
     }
 
     Ok(root)
@@ -135,7 +145,8 @@ fn ensure_header_rec(
                 ));
             }
             if is_last {
-                if t.explicit {
+                // (A table made by dotted keys cannot be opened again.)
+                if t.explicit || t.dotted != 0 {
                     return Err(Error::at_line(line, format!("duplicate table [{}]", seg)));
                 }
                 t.explicit = true;
@@ -255,16 +266,24 @@ fn ensure_array_rec(
     }
 }
 
-fn insert_dotted(cur: &mut Table, path: &[String], val: Value, line: u32) -> Result<(), Error> {
+// Adds the value at a dotted key of a section. The tables
+// on the way are made here, or were by the same section; one that a header or
+// another section made is complete.
+fn insert_dotted(
+    cur: &mut Table,
+    path: &[String],
+    val: Value,
+    line: u32,
+    section: u32,
+) -> Result<(), Error> {
+    let seg = &path[0];
     if path.len() == 1 {
-        let last = &path[0];
-        if cur.contains_key(last.as_str()) {
-            return Err(Error::at_line(line, format!("duplicate key '{}'", last)));
+        if cur.contains_key(seg.as_str()) {
+            return Err(Error::at_line(line, format!("duplicate key '{}'", seg)));
         }
-        cur.push_with_line(last.clone(), val, line);
+        cur.push_with_line(seg.clone(), val, line);
         return Ok(());
     }
-    let seg = &path[0];
     if !cur.contains_key(seg.as_str()) {
         cur.push_with_line(seg.clone(), Value::Table(Table::new()), line);
     }
@@ -276,7 +295,14 @@ fn insert_dotted(cur: &mut Table, path: &[String], val: Value, line: u32) -> Res
                     format!("cannot extend inline table '{}'", seg),
                 ));
             }
-            insert_dotted(t, &path[1..], val, line)
+            if t.explicit || (t.dotted != 0 && t.dotted != section) {
+                return Err(Error::at_line(
+                    line,
+                    format!("table '{}' is already defined", seg),
+                ));
+            }
+            t.dotted = section;
+            insert_dotted(t, &path[1..], val, line, section)
         }
         _ => Err(Error::at_line(line, format!("'{}' is not a table", seg))),
     }
@@ -308,64 +334,60 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_ws_and_newlines(&mut self) {
-        loop {
-            self.skip_space();
-            if self.i >= self.s.len() {
+    // Takes a newline (LF or CR LF), if there is one here.
+    fn newline(&mut self) -> bool {
+        let n = if self.s[self.i..].starts_with(b"\n") {
+            1
+        } else if self.s[self.i..].starts_with(b"\r\n") {
+            2
+        } else {
+            return false;
+        };
+        self.i += n;
+        self.line += 1;
+        true
+    }
+
+    // Takes a comment, up to the newline, if there is one here.
+    fn comment(&mut self) -> Result<(), Error> {
+        if self.peek() != Some(b'#') {
+            return Ok(());
+        }
+        while self.i < self.s.len() {
+            let b = self.s[self.i];
+            if b == b'\n' || self.s[self.i..].starts_with(b"\r\n") {
                 break;
             }
-            let b = self.s[self.i];
-            if b == b'#' {
-                while self.i < self.s.len() && self.s[self.i] != b'\n' {
-                    self.i += 1;
-                }
-            } else if b == b'\r' {
-                self.i += 1;
-                if self.i < self.s.len() && self.s[self.i] == b'\n' {
-                    self.i += 1;
-                }
-                self.line += 1;
-            } else if b == b'\n' {
-                self.i += 1;
-                self.line += 1;
-            } else {
-                break;
+            if is_invalid_singleline_ctrl(b) {
+                return Err(self.err("control character in comment".to_string()));
+            }
+            self.i += 1;
+        }
+        Ok(())
+    }
+
+    fn skip_ws_and_newlines(&mut self) -> Result<(), Error> {
+        loop {
+            self.skip_space();
+            self.comment()?;
+            if !self.newline() {
+                return Ok(());
             }
         }
     }
 
     fn end_of_line(&mut self) -> Result<(), Error> {
         self.skip_space();
-        if self.i >= self.s.len() {
+        self.comment()?;
+        if self.i >= self.s.len() || self.newline() {
             return Ok(());
         }
-        if self.s[self.i] == b'#' {
-            while self.i < self.s.len() && self.s[self.i] != b'\n' {
-                self.i += 1;
-            }
-        }
-        if self.i >= self.s.len() {
-            return Ok(());
-        }
-        if self.s[self.i] == b'\r' {
-            self.i += 1;
-            if self.i < self.s.len() && self.s[self.i] == b'\n' {
-                self.i += 1;
-            }
-            self.line += 1;
-            return Ok(());
-        }
-        if self.s[self.i] == b'\n' {
-            self.i += 1;
-            self.line += 1;
-            return Ok(());
-        }
-        Err(self.err(
-            format!(
-            "unexpected character '{}' at end of line",
-            self.s[self.i] as char
-        ),
-        ))
+        let c = self.next_utf8_char()?;
+        Err(self.err(format!("unexpected character {:?} at end of line", c)))
+    }
+
+    fn too_deep(&self) -> Error {
+        self.err("maximum nesting depth exceeded".to_string())
     }
 
     fn expect(&mut self, ch: u8) -> Result<(), Error> {
@@ -381,7 +403,7 @@ impl<'a> Parser<'a> {
         let mut parts: Vec<String> = Vec::new();
         loop {
             if parts.len() >= MAX_DEPTH {
-                return Err(self.err("maximum key nesting depth exceeded".to_string()));
+                return Err(self.too_deep());
             }
             self.skip_space();
             parts.push(self.simple_key()?);
@@ -696,18 +718,18 @@ impl<'a> Parser<'a> {
 
     fn array(&mut self, depth: usize) -> Result<Value, Error> {
         if depth >= MAX_DEPTH {
-            return Err(self.err("maximum nesting depth exceeded".to_string()));
+            return Err(self.too_deep());
         }
         self.expect(b'[')?;
         let mut items: Vec<Value> = Vec::new();
         loop {
-            self.skip_ws_and_newlines();
+            self.skip_ws_and_newlines()?;
             if self.peek() == Some(b']') {
                 self.i += 1;
                 return Ok(Value::Array(items));
             }
             items.push(self.value(depth + 1)?);
-            self.skip_ws_and_newlines();
+            self.skip_ws_and_newlines()?;
             if self.peek() == Some(b',') {
                 self.i += 1;
                 continue;
@@ -722,7 +744,7 @@ impl<'a> Parser<'a> {
 
     fn inline_table(&mut self, depth: usize) -> Result<Value, Error> {
         if depth >= MAX_DEPTH {
-            return Err(self.err("maximum nesting depth exceeded".to_string()));
+            return Err(self.too_deep());
         }
         self.expect(b'{')?;
         let mut t = Table::new();
@@ -740,8 +762,11 @@ impl<'a> Parser<'a> {
             self.skip_space();
             self.expect(b'=')?;
             self.skip_space();
-            let val = self.value(depth + 1)?;
-            insert_dotted(&mut t, &key, val, line)?;
+            if depth + key.len() > MAX_DEPTH {
+                return Err(self.too_deep());
+            }
+            let val = self.value(depth + key.len())?;
+            insert_dotted(&mut t, &key, val, line, 1)?;
             self.skip_space();
             if self.peek() == Some(b',') {
                 self.i += 1;

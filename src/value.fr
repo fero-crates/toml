@@ -1,6 +1,6 @@
 //! TOML DOM types: [`Value`], [`Table`], and [`Error`].
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 /// Error returned when parsing, deserializing, or serializing TOML.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,7 +223,7 @@ impl From<Table> for Value {
 ///
 /// `Display` formats the table as a TOML document (as [`Table::to_toml_string`]).
 /// `FromStr` parses a TOML document via [`parse`](crate::parse).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Table {
     pub(crate) keys: Vec<String>,
     pub(crate) vals: Vec<Value>,
@@ -231,6 +231,19 @@ pub struct Table {
     pub(crate) aot: Vec<bool>,
     pub(crate) explicit: bool,
     pub(crate) inline: bool,
+    // While parsing: made by dotted keys in this section (0: not).
+    pub(crate) dotted: u32,
+    // Where each key is, for a table with more than INDEX_FROM keys (else
+    // empty).
+    index: HashMap<String, usize>,
+}
+
+const INDEX_FROM: usize = 16;
+
+impl fmt::Debug for Table {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
 }
 
 impl Default for Table {
@@ -282,6 +295,8 @@ impl Table {
             aot: Vec::new(),
             explicit: false,
             inline: false,
+            dotted: 0,
+            index: HashMap::new(),
         }
     }
 
@@ -306,12 +321,33 @@ impl Table {
     }
 
     fn index_of(&self, key: &str) -> Option<usize> {
-        for i in 0..self.keys.len() {
-            if self.keys[i] == key {
-                return Some(i);
+        if !self.index.is_empty() {
+            return self.index.get(key).copied();
+        }
+        self.keys.iter().position(|k| k == key)
+    }
+
+    // Adds an entry whose key is not there yet.
+    fn push(&mut self, key: String, value: Value, line: u32, aot: bool) {
+        if !self.index.is_empty() {
+            self.index.insert(key.clone(), self.keys.len());
+        }
+        self.keys.push(key);
+        self.vals.push(value);
+        self.lines.push(line);
+        self.aot.push(aot);
+        if self.keys.len() == INDEX_FROM + 1 {
+            self.make_index();
+        }
+    }
+
+    fn make_index(&mut self) {
+        self.index.clear();
+        if self.keys.len() > INDEX_FROM {
+            for (i, k) in self.keys.iter().enumerate() {
+                self.index.insert(k.clone(), i);
             }
         }
-        None
     }
 
     /// Returns a reference to the value corresponding to `key`, if present.
@@ -347,25 +383,16 @@ impl Table {
             let old = std::mem::replace(&mut self.vals[i], value);
             return Some(old);
         }
-        self.keys.push(key);
-        self.vals.push(value);
-        self.lines.push(0);
-        self.aot.push(false);
+        self.push(key, value, 0, false);
         None
     }
 
     pub(crate) fn push_with_line(&mut self, key: String, value: Value, line: u32) {
-        self.keys.push(key);
-        self.vals.push(value);
-        self.lines.push(line);
-        self.aot.push(false);
+        self.push(key, value, line, false);
     }
 
     pub(crate) fn push_aot(&mut self, key: String, value: Value, line: u32) {
-        self.keys.push(key);
-        self.vals.push(value);
-        self.lines.push(line);
-        self.aot.push(true);
+        self.push(key, value, line, true);
     }
 
     pub(crate) fn is_aot(&self, key: &str) -> bool {
@@ -378,6 +405,7 @@ impl Table {
         self.keys.remove(idx);
         self.lines.remove(idx);
         self.aot.remove(idx);
+        self.make_index();
         Some(self.vals.remove(idx))
     }
 

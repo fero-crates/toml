@@ -137,6 +137,11 @@ pub(crate) fn format_table(table: &Table) -> String {
     out
 }
 
+// The f64 with the shortest digits of the f32: 0.1, not 0.10000000149011612.
+fn float32(v: f32) -> Value {
+    Value::Float(v.to_string().parse().unwrap_or(v as f64))
+}
+
 /// Formats a single [`Value`] in inline TOML syntax.
 pub(crate) fn format_value(v: &Value) -> String {
     let mut out = String::new();
@@ -386,7 +391,7 @@ impl Serializer for ValueSerializer {
         Ok(Value::Integer(v as i64))
     }
     fn serialize_f32(self, v: f32) -> Result<Value, Error> {
-        Ok(Value::Float(v as f64))
+        Ok(float32(v))
     }
     fn serialize_f64(self, v: f64) -> Result<Value, Error> {
         Ok(Value::Float(v))
@@ -588,11 +593,8 @@ impl SerializeMap for MapSer {
             .next_key
             .take()
             .ok_or_else(|| Error::new("serialize_value called before serialize_key".to_string()))?;
-        match value.serialize(OptionAwareValueSerializer)? {
-            Some(v) => {
-                self.table.insert(k, v);
-            }
-            None => {}
+        if let Some(v) = value.serialize(OptionAwareValueSerializer)? {
+            self.table.insert(k, v);
         }
         Ok(())
     }
@@ -613,11 +615,8 @@ impl SerializeStruct for StructSer {
         key: &str,
         value: &T,
     ) -> Result<(), Error> {
-        match value.serialize(OptionAwareValueSerializer)? {
-            Some(v) => {
-                self.table.insert(key.to_string(), v);
-            }
-            None => {}
+        if let Some(v) = value.serialize(OptionAwareValueSerializer)? {
+            self.table.insert(key.to_string(), v);
         }
         Ok(())
     }
@@ -639,11 +638,8 @@ impl SerializeStructVariant for StructVariantSer {
         key: &str,
         value: &T,
     ) -> Result<(), Error> {
-        match value.serialize(OptionAwareValueSerializer)? {
-            Some(v) => {
-                self.table.insert(key.to_string(), v);
-            }
-            None => {}
+        if let Some(v) = value.serialize(OptionAwareValueSerializer)? {
+            self.table.insert(key.to_string(), v);
         }
         Ok(())
     }
@@ -703,7 +699,7 @@ impl Serializer for OptionAwareValueSerializer {
         Ok(Some(ValueSerializer.serialize_u128(v)?))
     }
     fn serialize_f32(self, v: f32) -> Result<Option<Value>, Error> {
-        Ok(Some(Value::Float(v as f64)))
+        Ok(Some(float32(v)))
     }
     fn serialize_f64(self, v: f64) -> Result<Option<Value>, Error> {
         Ok(Some(Value::Float(v)))
